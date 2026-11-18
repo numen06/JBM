@@ -2375,7 +2375,12 @@ class AuthService:
                 and not await self.cache.get_json("refresh_family_revoked:" + member)
             ):
                 existing.append(row)
-        for stale in existing:
+        limit = 3 if terminal == "app" else 1
+        existing.sort(key=lambda row: (
+            datetime.fromisoformat(str(row.get("loginTime") or "1970-01-01T00:00:00Z").replace("Z", "+00:00")).timestamp(),
+            str(row.get("familyId") or ""),
+        ))
+        for stale in existing[:max(0, len(existing) - limit + 1)]:
             stale_family = str(stale.get("familyId") or "")
             if stale_family:
                 await self._revoke_refresh_family(stale_family, reason="replaced")
@@ -2399,7 +2404,7 @@ class AuthService:
             "loginLocation": "",
             "browser": "",
             "os": "",
-            "loginTime": previous.get("loginTime") or _timestamp(now),
+            "loginTime": previous.get("loginTime") or _timestamp(time.time()),
             "lastRefreshTime": _timestamp(now) if previous else None,
             "refreshExpiresAt": (refresh_state or {}).get("refreshExpiresAt"),
             "expiredTime": _timestamp(expires_at),
@@ -2488,7 +2493,7 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _timestamp(seconds: int) -> str:
+def _timestamp(seconds: int | float) -> str:
     return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 

@@ -116,7 +116,7 @@ def test_terminal_lifecycle_in_memory():
     asyncio.run(terminal_lifecycle())
 
 
-@pytest.mark.parametrize("terminal", ["web", "miniapp", "app"])
+@pytest.mark.parametrize("terminal", ["web", "miniapp"])
 def test_same_terminal_replaces_even_a_session_with_expired_access(terminal):
     async def exercise():
         async with backends() as (cache, _):
@@ -132,6 +132,61 @@ def test_same_terminal_replaces_even_a_session_with_expired_access(terminal):
             assert renewed["terminal_type"] == terminal
 
     asyncio.run(exercise())
+
+
+async def app_capacity(redis_url=None):
+    async with backends(redis_url) as (cache1, cache2):
+        auth, other = service(cache1, Terminals()), service(cache2, Terminals())
+        other.signer = auth.signer
+        web, miniapp = await login(auth, "web"), await login(auth, "miniapp")
+        apps = [await login(auth if i % 2 else other, "app") for i in range(3)]
+        # A refresh must not make the oldest device look like a new login.
+        apps[0] = await other.refresh_token(form(apps[0]))
+        # Expired access still occupies a slot while refresh remains valid.
+        await cache1.delete("access:" + _hash_token(apps[0]["access_token"]))
+        fourth = await login(other, "app")
+        with pytest.raises(AuthError):
+            await auth.refresh_token(form(apps[0]))
+        for token in [*apps[1:], fourth, web, miniapp]:
+            assert (await other.userinfo(token["access_token"]))["userId"] == 7
+        for token in [*apps[1:], fourth]:
+            assert (await auth.refresh_token(form(token)))["terminal_type"] == "app"
+        # A device logout frees only its own slot.
+        await auth.logout(fourth["access_token"])
+        replacement = await login(other, "app")
+        assert (await auth.userinfo(replacement["access_token"]))["userId"] == 7
+
+    async with backends(redis_url) as (cache1, cache2):
+        auth, other = service(cache1, Terminals()), service(cache2, Terminals())
+        other.signer = auth.signer
+        results = await asyncio.gather(
+            *(login(auth if i % 2 else other, "app") for i in range(8)),
+            return_exceptions=True,
+        )
+        live = []
+        for token in results:
+            if isinstance(token, AuthError):
+                continue
+            try:
+                await other.userinfo(token["access_token"])
+                live.append(token)
+            except AuthError:
+                with pytest.raises(AuthError):
+                    await auth.refresh_token(form(token))
+        assert len(live) == 3
+        for token in live:
+            assert (await other.refresh_token(form(token)))["terminal_type"] == "app"
+
+
+def test_app_three_device_capacity_in_memory():
+    asyncio.run(app_capacity())
+
+
+def test_app_three_device_capacity_across_redis_workers():
+    url = os.environ.get("JBM_AUTH_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("set JBM_AUTH_TEST_REDIS_URL")
+    asyncio.run(app_capacity(url))
 
 
 def test_terminal_lifecycle_across_real_redis_workers():
