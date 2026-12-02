@@ -32,9 +32,12 @@ class Terminals(Repository):
         )
 
 
-async def login(auth, terminal):
+async def login(auth, terminal, installation=None):
     repo = auth.repository
-    return await auth._issue_user_token(repo.clients[terminal], repo.account, repo.user, "all")
+    return await auth._issue_user_token(
+        repo.clients[terminal], repo.account, repo.user, "all",
+        app_installation_hash=_hash_token(installation) if installation else None,
+    )
 
 
 def form(token):
@@ -178,6 +181,42 @@ async def app_capacity(redis_url=None):
             assert (await other.refresh_token(form(token)))["terminal_type"] == "app"
 
 
+async def app_installations(redis_url=None):
+    async with backends(redis_url) as (cache1, cache2):
+        auth, other = service(cache1, Terminals()), service(cache2, Terminals())
+        other.signer = auth.signer
+        first_id, second_id, third_id = (letter * 43 for letter in "ABC")
+        original = await login(auth, "app")
+        with pytest.raises(AuthError, match="安装标识无效"):
+            await other.refresh_token({**form(original), "app_installation_id": "invalid"})
+        original = await other.refresh_token({**form(original), "app_installation_id": first_id})
+        second = await login(other, "app", second_id)
+        third = await login(other, "app", third_id)
+        # A signed-in installation cannot change its slot through a refresh request.
+        third = await auth.refresh_token({**form(third), "app_installation_id": second_id})
+        first = await login(other, "app", first_id)
+        with pytest.raises(AuthError):
+            await auth.refresh_token(form(original))
+        for token in (first, second, third):
+            assert (await auth.userinfo(token["access_token"]))["userId"] == 7
+        await auth.logout(first["access_token"])
+        for token in (second, third):
+            assert (await other.refresh_token(form(token)))["terminal_type"] == "app"
+
+    async with backends(redis_url) as (cache1, cache2):
+        auth, other = service(cache1, Terminals()), service(cache2, Terminals())
+        other.signer = auth.signer
+        legacy = await login(auth, "app")
+        current = await login(other, "app", first_id)
+        with pytest.raises(AuthError):
+            await auth.refresh_token({**form(legacy), "app_installation_id": first_id})
+        assert (await other.userinfo(current["access_token"]))["userId"] == 7
+
+
+def test_app_installation_relogin_replaces_only_own_session():
+    asyncio.run(app_installations())
+
+
 def test_app_three_device_capacity_in_memory():
     asyncio.run(app_capacity())
 
@@ -187,6 +226,7 @@ def test_app_three_device_capacity_across_redis_workers():
     if not url:
         pytest.skip("set JBM_AUTH_TEST_REDIS_URL")
     asyncio.run(app_capacity(url))
+    asyncio.run(app_installations(url))
 
 
 def test_terminal_lifecycle_across_real_redis_workers():

@@ -453,6 +453,7 @@ class AuthService:
             raise AuthError("客户端不存在", 401)
         self._validate_redirect_uri(client, redirect_uri)
         code_challenge, code_challenge_method = self._validate_pkce_request(form)
+        installation_hash = self._app_installation_hash(client, form)
         try:
             account, user, scope = await self._authenticate_user_for_client(client, form)
         except AuthError as exc:
@@ -479,6 +480,7 @@ class AuthService:
                 "scope": scope,
                 "loginType": str(form.get("loginType") or "PASSWORD").upper(),
                 "codeChallenge": code_challenge,
+                "appInstallationHash": installation_hash,
                 "codeChallengeMethod": code_challenge_method,
             },
             str(form.get("state") or "").strip(),
@@ -654,7 +656,10 @@ class AuthService:
             "login_type": cached.get("loginType") or "PASSWORD",
             "auth_time": cached.get("authTime"),
         }
-        return await self._issue_user_token(client, account, user, str(cached.get("scope") or "all"), login_context=form)
+        return await self._issue_user_token(
+            client, account, user, str(cached.get("scope") or "all"),
+            login_context=form, app_installation_hash=cached.get("appInstallationHash"),
+        )
 
     async def _password_login_for_client(
         self,
@@ -1115,6 +1120,7 @@ class AuthService:
         if not client:
             raise AuthError("客户端无效", 401)
         self._validate_token_client(client, form)
+        installation_hash = state.get("appInstallationHash") or self._app_installation_hash(client, form)
         # Authentication must precede every mutation, including replay revocation.
         await self._check_session_policy(state)
         state, reused = await self.cache.consume_refresh(
@@ -1153,6 +1159,7 @@ class AuthService:
             str(state.get("scope") or "all"),
             family_id=family_id,
             login_context=form,
+            app_installation_hash=installation_hash,
         )
 
     async def logout(self, token: str | None = None, refresh_token: str | None = None, context: Mapping[str, Any] | None = None) -> dict[str, bool]:
@@ -1454,6 +1461,7 @@ class AuthService:
             row.pop("jti", None)
             row.pop("accessExpiresAt", None)
             row.pop("familyId", None)
+            row.pop("appInstallationHash", None)
             row.pop("accountVersion", None)
             row.pop("refreshExpiresAt", None)
         total = len(rows)
@@ -2131,6 +2139,15 @@ class AuthService:
         if self.require_https_redirects and urlparse(redirect_uri).scheme.lower() != "https":
             raise AuthError("redirect_uri必须使用HTTPS", 400, "invalid_request")
 
+    @staticmethod
+    def _app_installation_hash(client: Mapping[str, Any], form: Mapping[str, Any]) -> str | None:
+        installation = form.get("app_installation_id")
+        if client.get("terminalType") != "app" or installation in (None, ""):
+            return None
+        if not isinstance(installation, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", installation):
+            raise AuthError("APP 安装标识无效", 400, "invalid_request")
+        return _hash_token(installation)
+
     def _validate_pkce_request(self, form: Mapping[str, Any]) -> tuple[str, str]:
         challenge = str(form.get("code_challenge") or form.get("codeChallenge") or "").strip()
         method = str(form.get("code_challenge_method") or form.get("codeChallengeMethod") or "").strip()
@@ -2187,6 +2204,7 @@ class AuthService:
         scope: str,
         family_id: str | None = None,
         login_context: Mapping[str, Any] | None = None,
+        app_installation_hash: str | None = None,
     ) -> dict[str, Any]:
         user_id = int(user["user_id"])
         app_id = int(client.get("appId") or 0)
@@ -2272,6 +2290,7 @@ class AuthService:
             "scope": scope,
             "mustChangePassword": bool(account.get("must_change_password")),
             "passwordExpired": bool(account.get("password_expired")),
+            "appInstallationHash": app_installation_hash if terminal == "app" else None,
             "familyId": family_id,
             "accessKey": access_key,
             "accessJti": jti,
@@ -2380,14 +2399,22 @@ class AuthService:
             datetime.fromisoformat(str(row.get("loginTime") or "1970-01-01T00:00:00Z").replace("Z", "+00:00")).timestamp(),
             str(row.get("familyId") or ""),
         ))
-        for stale in existing[:max(0, len(existing) - limit + 1)]:
+        previous = await self.cache.get_json("family_session:" + family_id) or {}
+        installation = (refresh_state or {}).get("appInstallationHash") if terminal == "app" else None
+        same_device = [row for row in existing if installation and row.get("appInstallationHash") == installation]
+        if previous and same_device:
+            # A legacy refresh can attach its installation for the first time.
+            # It must not displace a newer login that already owns that installation.
+            await self._revoke_refresh_family(family_id, reason="replaced")
+            raise AuthError("登录会话已失效，请重新登录", 400, "invalid_grant")
+        other_devices = [row for row in existing if not installation or row.get("appInstallationHash") != installation]
+        for stale in same_device + other_devices[:max(0, len(other_devices) - limit + 1)]:
             stale_family = str(stale.get("familyId") or "")
             if stale_family:
                 await self._revoke_refresh_family(stale_family, reason="replaced")
                 await self.record_session_event("SESSION_REPLACED", stale, refresh_state, message="同一终端新登录，原会话已下线")
             elif stale.get("tokenId"):
                 await self.revoke_access_session(str(stale["tokenId"]))
-        previous = await self.cache.get_json("family_session:" + family_id) or {}
         row = {
             "tokenId": _hash_token(access_token),
             "userId": claims.get("user_id"),
@@ -2396,6 +2423,7 @@ class AuthService:
             "companyId": claims.get("tenant_id"),
             "appId": claims.get("app_id"),
             "appName": client.get("clientId"),
+            "appInstallationHash": installation,
             "terminalType": terminal,
             "userName": claims.get("username"),
             "root": bool(claims.get("root")),
