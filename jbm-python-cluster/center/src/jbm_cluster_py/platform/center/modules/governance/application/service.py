@@ -253,6 +253,7 @@ class GovernanceService:
         context: dict[str, Any] = {
             "appId": str(app_id),
             "tenantId": str(active_tenant),
+            "tenantName": await self.repository.tenant_name(active_tenant),
             "userId": str(user_id),
             "platform": platform,
             "tenantAdmin": tenant_admin,

@@ -17,6 +17,17 @@ SUPER_ADMIN = {"userId": 1, "tenantId": 1, "roles": ["super_admin"]}
 
 
 @pytest.mark.asyncio
+async def test_feature_context_names_the_authenticated_tenant() -> None:
+    repository = AsyncMock()
+    repository.tenant_name.return_value = "示例租户"
+    context = await GovernanceService(repository).feature_context({**TENANT, "appId": 3000})
+
+    repository.tenant_name.assert_awaited_once_with(2000)
+    assert context["tenantId"] == "2000"
+    assert context["tenantName"] == "示例租户"
+
+
+@pytest.mark.asyncio
 async def test_current_user_update_preserves_zero_user_id() -> None:
     store = AsyncMock()
     service = CompatibilityService(store, AsyncMock(), AsyncMock())

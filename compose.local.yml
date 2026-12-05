@@ -5,6 +5,7 @@ x-python-config: &python-config >-
 
 x-python-environment: &python-environment
   JBM_PROFILE: dev
+  JBM_DATABASE_URL: ${JBM_DATABASE_URL:?set JBM_DATABASE_URL to the DEBUG OceanBase tenant URL}
   JBM_CONFIG_JSON: *python-config
 
 x-python-service: &python-service
@@ -19,23 +20,6 @@ x-python-service: &python-service
     start_period: 20s
 
 services:
-  mysql:
-    image: mysql:8.4
-    restart: unless-stopped
-    environment:
-      MYSQL_ROOT_PASSWORD: jbm-local
-      MYSQL_DATABASE: jbm-7.3
-      TZ: Asia/Shanghai
-    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
-    ports: ["127.0.0.1:13306:3306"]
-    volumes: ["mysql-data:/var/lib/mysql"]
-    networks: [jbm73-python]
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -pjbm-local --silent"]
-      interval: 5s
-      timeout: 5s
-      retries: 30
-
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -218,7 +202,6 @@ services:
     command: ["sh", "-c", "alembic -c center/alembic.ini upgrade head && python -m jbm_cluster_py.platform.center.bootstrap.seed && python -m jbm_cluster_py.platform.center.main"]
     ports: ["127.0.0.1:7777:7777"]
     depends_on:
-      mysql: {condition: service_healthy}
       rnacos-init: {condition: service_completed_successfully}
 
   jbm-cluster-platform-auth:
@@ -272,6 +255,7 @@ services:
       JBM_APP: job
       JBM_HEALTH_PORT: "4444"
       JBM_DB_BACKUP_ROOT: /app/data/database-backups
+      JBM_WINDMILL_TOKEN: ${JBM_WINDMILL_TOKEN:-}
     command: ["python", "-m", "jbm_cluster_py.platform.job.main"]
     volumes: ["database-backups:/app/data/database-backups"]
     ports: ["127.0.0.1:4444:4444"]
@@ -349,7 +333,6 @@ volumes:
   operation-audit-spool:
   security-audit-backup:
   database-backups:
-  mysql-data:
   redis-data:
   rabbitmq-data:
   kafka-data:

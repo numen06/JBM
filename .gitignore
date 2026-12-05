@@ -88,3 +88,4 @@ jbm-python-cluster/auth/data/*.download
 /.artifacts
 
 /.release-output/
+/.env

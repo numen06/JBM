@@ -254,6 +254,10 @@ class SqlGovernanceRepository:
             params["keyword"] = f"%{keyword}%"
         return await self._all(f"SELECT * FROM base_org {where} ORDER BY COALESCE(level, 0), id", params)
 
+    async def tenant_name(self, tenant_id: int) -> str | None:
+        row = await self._one("SELECT org_name FROM base_org WHERE id = :id", {"id": tenant_id})
+        return row["orgName"] if row else None
+
     async def list_dicts(self, parent_id: int | None = None) -> list[dict[str, Any]]:
         if parent_id is None:
             return await self._all("SELECT * FROM base_dic WHERE parent_id IS NULL ORDER BY id")

@@ -43,6 +43,7 @@ window.JBM_ADMIN_CONFIG = {
   oauthAuthorizeBaseUrl: "$js_oauth_authorize_base_url"
 }
 EOF
+chmod 0644 /usr/share/nginx/html/env.js
 
 cat > /etc/nginx/conf.d/default.conf <<EOF
 server {

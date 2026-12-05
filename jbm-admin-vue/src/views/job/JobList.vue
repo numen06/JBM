@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Plus, Pencil, Play, Pause, RotateCcw, Trash2, ScrollText } from 'lucide-vue-next'
 import { RouterLink } from 'vue-router'
 import PageHeader from '@/components/PageHeader.vue'
@@ -19,10 +19,17 @@ import {
   changeJobStatus,
   createJob,
   deleteJob,
+  getCalculationWorkflows,
+  getRecoveryChecks,
   listJobs,
+  runRecoveryCheck,
   runJob,
   updateJob,
+  type CalculationWorkflow,
+  type RecoveryCheckRun,
 } from '@/api/job'
+import { isSuperAdministrator } from '@/lib/adminAccess'
+import { useAuthStore } from '@/stores/auth'
 import { listBaseApis } from '@/api/baseApi'
 import { listOpenApiOperations } from '@/api/openapiDocs'
 import type { BaseApi, OpenApiOperationView, SysJob } from '@/api/types'
@@ -35,6 +42,56 @@ const targetLoading = ref(false)
 const targetError = ref('')
 const targetKeyword = ref('')
 const selectedTarget = ref('')
+const auth = useAuthStore()
+const workflowAvailable = ref(false)
+const workflowError = ref('')
+const checkingRecovery = ref(false)
+const recoveryRuns = ref<RecoveryCheckRun[]>([])
+const calculationWorkflows = ref<CalculationWorkflow[]>([])
+const recoveryLabels = { PENDING: '排队中', RUNNING: '运行中', SUCCESS: '通过', FAILED: '失败', SKIPPED: '上一轮未结束，已跳过' }
+let recoveryTimer: ReturnType<typeof setTimeout> | undefined
+let mounted = true
+
+async function refreshRecoveryChecks() {
+  clearTimeout(recoveryTimer)
+  try {
+    const status = await getRecoveryChecks()
+    workflowAvailable.value = status.available
+    recoveryRuns.value = status.runs
+    workflowError.value = ''
+    if (mounted && status.runs.some(run => run.state === 'PENDING' || run.state === 'RUNNING')) {
+      recoveryTimer = setTimeout(refreshRecoveryChecks, 2000)
+    }
+  } catch (error) {
+    workflowError.value = error instanceof Error ? error.message : '获取计算工作流失败'
+  }
+}
+
+async function checkRecovery() {
+  checkingRecovery.value = true
+  try {
+    await runRecoveryCheck()
+    await refreshRecoveryChecks()
+  } catch (error) {
+    workflowError.value = error instanceof Error ? error.message : '提交自检失败'
+  } finally {
+    checkingRecovery.value = false
+  }
+}
+
+onMounted(() => {
+  if (!isSuperAdministrator(auth.user)) return
+  void refreshRecoveryChecks()
+  void getCalculationWorkflows().then(rows => {
+    calculationWorkflows.value = rows
+  }).catch(error => {
+    workflowError.value = error instanceof Error ? error.message : '获取计算调度失败'
+  })
+})
+onUnmounted(() => {
+  mounted = false
+  clearTimeout(recoveryTimer)
+})
 
 type TargetKind = 'registered' | 'api'
 
@@ -417,6 +474,37 @@ async function handleDelete(row: SysJob) {
         </Button>
       </template>
     </PageHeader>
+
+    <section v-if="workflowAvailable || calculationWorkflows.length || workflowError" class="rounded-lg border p-4" aria-label="计算工作流">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-sm font-medium">计算工作流</h2>
+          <p v-if="!calculationWorkflows.length" class="text-sm text-muted-foreground">用示例数据检查补齐差分、五分钟汇总和重复执行。</p>
+        </div>
+        <Button v-if="workflowAvailable" variant="outline" :disabled="checkingRecovery || recoveryRuns.some(run => run.state === 'PENDING' || run.state === 'RUNNING')" @click="checkRecovery">
+          运行补算自检
+        </Button>
+      </div>
+      <ul v-if="calculationWorkflows.length" class="mt-3 space-y-2 text-sm">
+        <li v-for="workflow in calculationWorkflows" :key="workflow.name" class="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span class="font-medium">{{ workflow.name }}</span>
+          <Badge :variant="workflow.enabled ? 'default' : 'secondary'">{{ workflow.enabled ? '已启用' : '已停用' }}</Badge>
+          <code class="text-xs text-muted-foreground">{{ workflow.cron }}</code>
+          <span v-if="workflow.recent">最近运行 {{ recoveryLabels[workflow.recent.state] }} · {{ new Date(workflow.recent.createdAt).toLocaleString() }}</span>
+          <span v-if="workflow.recent?.waitingSource" class="text-muted-foreground">等待源数据 {{ workflow.recent.waitingSource }} 个窗口</span>
+          <span v-if="workflow.recent?.verifiedRows" class="text-muted-foreground">已回读 {{ workflow.recent.verifiedRows }} 条</span>
+        </li>
+      </ul>
+      <p v-if="workflowError" role="alert" class="mt-2 text-sm text-destructive">{{ workflowError }}</p>
+      <ul v-if="recoveryRuns.length" class="mt-2 space-y-1 text-sm">
+        <li v-for="run in recoveryRuns" :key="run.id" class="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <Badge :variant="run.state === 'SUCCESS' ? 'default' : 'secondary'">{{ recoveryLabels[run.state] }}</Badge>
+          <span>{{ new Date(run.createdAt).toLocaleString() }}</span>
+          <span v-if="run.durationMs !== null">{{ run.durationMs }} ms</span>
+          <code class="break-all text-xs text-muted-foreground">{{ run.id }}</code>
+        </li>
+      </ul>
+    </section>
 
     <DataTableShell :loading="loading" :error="error" :empty="!items.length">
       <Table>

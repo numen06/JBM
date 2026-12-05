@@ -1,0 +1,21 @@
+[
+  {
+    "path": "u/admin/building_scheduled_calculation",
+    "summary": "建筑定时计算",
+    "cron": "0 */5 * * * *",
+    "steps": [
+      {"id": "submit", "label": "提交已闭合的十五分钟窗口", "action": "live"},
+      {"id": "verify", "label": "核对计算结果", "action": "status", "keys": "results.submit.taskKeys", "attempts": 18, "retrySeconds": 12}
+    ]
+  },
+  {
+    "path": "u/admin/building_historical_recovery",
+    "summary": "建筑历史补算",
+    "cron": "45 */5 * * * *",
+    "steps": [
+      {"id": "replay", "label": "提交历史缺口和刷新窗口", "action": "historical"},
+      {"id": "audit", "label": "巡检并补齐结果缺口", "action": "audit"},
+      {"id": "verify", "label": "核对补算结果", "action": "status", "keys": "[...new Set(results.replay.taskKeys.concat(results.audit.taskKeys))]", "attempts": 48, "retrySeconds": 20}
+    ]
+  }
+]

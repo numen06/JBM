@@ -19,6 +19,7 @@ from jbm_cluster_py.platform.job.router import build_job_router
 from jbm_cluster_py.platform.job.service import JobService
 from jbm_cluster_py.platform.job.database_backups import DatabaseBackups
 from jbm_cluster_py.platform.job.database_backup_router import build_database_backup_router
+from jbm_cluster_py.platform.job.workflow_router import build_workflow_router
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +122,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     app.include_router(build_job_router(job_service))
     app.include_router(build_database_backup_router())
+    app.include_router(build_workflow_router())
     return app
 
 

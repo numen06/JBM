@@ -4,6 +4,33 @@ import { DEFAULT_PAGE_SIZE } from '@/constants/pagination'
 
 const JOB_BASE = '/job/sysJob'
 const LOG_BASE = '/job/sysJobLog'
+const RECOVERY_CHECK = `${JOB_BASE}/workflows/history-recovery-check`
+
+export interface RecoveryCheckRun {
+  id: string
+  createdAt: string
+  durationMs: number | null
+  state: 'PENDING' | 'RUNNING' | 'SUCCESS' | 'FAILED' | 'SKIPPED'
+}
+
+export async function getRecoveryChecks() {
+  return unwrap(await get<{ available: boolean; runs: RecoveryCheckRun[] }>(RECOVERY_CHECK))
+}
+
+export async function runRecoveryCheck() {
+  return unwrap(await post<{ id: string }>(RECOVERY_CHECK, {}))
+}
+
+export interface CalculationWorkflow {
+  name: string
+  enabled: boolean
+  cron: string
+  recent: (RecoveryCheckRun & { waitingSource?: number; verifiedRows?: number }) | null
+}
+
+export async function getCalculationWorkflows() {
+  return unwrap(await get<CalculationWorkflow[]>(`${JOB_BASE}/workflows/calculations`))
+}
 
 export interface JobListQuery {
   keyword?: string
