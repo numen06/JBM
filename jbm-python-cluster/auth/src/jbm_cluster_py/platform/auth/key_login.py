@@ -577,12 +577,15 @@ class KeyLoginService:
         key_id = state.get("credentialId")
         if not key_id:
             return
-        async with self.engine.connect() as conn:
+        async with self.auth.repository.identity_connection() as conn:
             row = (
                 (await conn.execute(select(credentials).where(credentials.c.id == key_id)))
                 .mappings()
                 .first()
             )
+        self.require_session_credential(state, account, row)
+
+    def require_session_credential(self, state: dict, account: dict, row: Any) -> None:
         if not row or int(row["user_id"]) != int(state["userId"]):
             raise AuthError("登录密钥已移除，请重新登录", 401, "invalid_grant")
         self.require_current_key(row, account)

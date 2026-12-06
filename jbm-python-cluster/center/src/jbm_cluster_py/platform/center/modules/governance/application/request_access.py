@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import json
 import re
+import secrets
 import time
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import HTTPException
+from redis.exceptions import RedisError
 from sqlalchemy import text
 
 from jbm_cluster_py.common.api_access import (
@@ -23,8 +28,11 @@ from jbm_cluster_py.common.api_access import (
     require_api_boundary,
     signature_payload,
     tenant_administration_api,
+    tenant_audit_api,
 )
 
+PROJECT_SCOPE_PATH = "/api/v1/building/project-scope"
+PROJECT_PROOF_PREFIX = "jbm-project-scope."
 
 class RequestAccessService:
     def __init__(self, repository: Any, redis: Any, auth: Any):
@@ -71,54 +79,110 @@ class RequestAccessService:
             "OPTIONS",
         }:
             raise HTTPException(403, "非法接口标识")
+        token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        identity = None
+        if token.startswith(PROJECT_PROOF_PREFIX):
+            identity = await self.consume_project_proof(body, service, method, path, token)
         if metadata_path(path):
             if body.get("key"):
                 raise HTTPException(403, "API Key不能访问内部接口文档")
             identity = await self.auth.authenticate(authorization)
             authorize_api(service, method, path, identity)
             return {"allowed": True, "identity": identity}
-        api = await self.api(service, method, path)
         if body.get("key"):
-            return await self.signed(body, api)
-        identity = await self.auth.authenticate(authorization)
+            return await self.signed(body, await self.api(service, method, path))
+        if identity is None:
+            # The live route definition and caller identity are independent.
+            # A decision below still requires both and uses the current API status.
+            catalog = asyncio.create_task(self.api(service, method, path))
+            try:
+                identity = await self.auth.authenticate(authorization)
+                api = await catalog
+            finally:
+                if not catalog.done():
+                    catalog.cancel()
+                await asyncio.gather(catalog, return_exceptions=True)
+        else:
+            api = await self.api(service, method, path)
         require_api_boundary(service, path, identity)
         self.require_recent_authentication(service, method, path, identity)
         if api is not None:
             if api.get("status") != 1:
                 raise HTTPException(403, "接口已停用")
-            async with self.repository.engine.connect() as conn:
-                authorities = (
-                    (
-                        await conn.execute(
-                            text(
-                                "SELECT authority FROM base_authority WHERE api_id=:api AND status=1 AND (app_id IS NULL OR app_id=:app)"
-                            ),
-                            {"api": api["api_id"], "app": identity.get("appId")},
-                        )
+            policy_grants_access = (
+                is_platform(identity)
+                or tenant_administration_api(service, method, path, identity)
+                or tenant_audit_api(service, method, path, identity)
+            )
+            if not policy_grants_access:
+                async with self.repository.engine.connect() as conn:
+                    authorities = await conn.execute(
+                        text(
+                            """
+                            SELECT authority FROM base_authority
+                            WHERE api_id=:api AND status=1 AND (app_id IS NULL OR app_id=:app)
+                            UNION
+                            SELECT aa.authority FROM base_authority_action link
+                            JOIN base_authority ap ON ap.authority_id=link.authority_id
+                            JOIN base_authority aa ON aa.action_id=link.action_id
+                            WHERE ap.api_id=:api AND ap.status=1 AND aa.status=1
+                              AND (aa.app_id IS NULL OR aa.app_id=:app)
+                              AND (link.expire_time IS NULL OR link.expire_time>CURRENT_TIMESTAMP)
+                            """
+                        ),
+                        {"api": api["api_id"], "app": identity.get("appId")},
                     )
-                    .scalars()
-                    .all()
-                )
-                action_codes = (
-                    (
-                        await conn.execute(
-                            text(
-                                "SELECT DISTINCT aa.authority FROM base_authority_action link JOIN base_authority ap ON ap.authority_id=link.authority_id JOIN base_authority aa ON aa.action_id=link.action_id WHERE ap.api_id=:api AND ap.status=1 AND aa.status=1 AND (aa.app_id IS NULL OR aa.app_id=:app) AND (link.expire_time IS NULL OR link.expire_time>CURRENT_TIMESTAMP)"
-                            ),
-                            {"api": api["api_id"], "app": identity.get("appId")},
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            from jbm_cluster_py.common.api_access import tenant_audit_api
-            if not is_platform(identity) and not tenant_administration_api(service, method, path, identity) and not tenant_audit_api(service, method, path, identity) and not (
-                set(authorities) | set(action_codes)
-            ) & permission_codes(identity):
-                raise HTTPException(403, "未获准调用此API")
+                    if not set(authorities.scalars()) & permission_codes(identity):
+                        raise HTTPException(403, "未获准调用此API")
         else:
             authorize_api(service, method, path, identity)
-        return {"allowed": True, "identity": identity}
+        result = {"allowed": True, "identity": identity}
+        if not token.startswith(PROJECT_PROOF_PREFIX) and service == "iot-platform" and method == "POST":
+            proof = await self.issue_project_proof(body.get("buildingProject"), identity)
+            if proof:
+                result["projectScopeProof"] = proof
+        return result
+
+    async def issue_project_proof(self, scope: Any, identity: dict[str, Any]) -> str | None:
+        if not isinstance(scope, dict) or self.redis.client is None:
+            return None
+        tenant, project = str(scope.get("tenant") or ""), str(scope.get("project") or "")
+        if not re.fullmatch(r"[0-9]{1,19}", tenant) or not re.fullmatch(r"[0-9]{1,19}", project):
+            return None
+        if tenant != str(identity.get("tenantId") or identity.get("companyId") or "") and not is_platform(identity):
+            # Cross-tenant delegated requests retain their existing delegated credential path.
+            return None
+        proof = PROJECT_PROOF_PREFIX + secrets.token_urlsafe(32)
+        key = "jbm:building-project:" + hashlib.sha256(proof.encode()).hexdigest()
+        try:
+            stored = await self.redis.client.set(
+                key, json.dumps({"tenant": tenant, "project": project, "identity": identity}), ex=10, nx=True,
+            )
+        except RedisError as exc:
+            raise ConnectionError("项目校验凭据服务不可用") from exc
+        return proof if stored else None
+
+    async def consume_project_proof(
+        self, body: dict[str, Any], service: str, method: str, path: str, token: str,
+    ) -> dict[str, Any]:
+        if (service, method, path) != ("smart-building-app", "GET", PROJECT_SCOPE_PATH) or body.get("key"):
+            raise PermissionError("项目校验凭据仅用于项目归属查询")
+        if not re.fullmatch(r"jbm-project-scope\.[A-Za-z0-9_-]{43}", token):
+            raise PermissionError("项目校验凭据无效")
+        if self.redis.client is None:
+            raise ConnectionError("项目校验凭据服务不可用")
+        key = "jbm:building-project:" + hashlib.sha256(token.encode()).hexdigest()
+        try:
+            value = await self.redis.client.getdel(key)
+        except RedisError as exc:
+            raise ConnectionError("项目校验凭据服务不可用") from exc
+        if value is None:
+            raise PermissionError("项目校验凭据已使用或已过期")
+        scope = json.loads(value)
+        if (body.get("tenant") != scope["tenant"] or
+                parse_qs(str(body.get("query") or ""), keep_blank_values=True) != {"projectId": [scope["project"]]}):
+            raise PermissionError("项目校验凭据与当前请求不一致")
+        return scope["identity"]
 
     @staticmethod
     def require_recent_authentication(service: str, method: str, path: str, identity: dict[str, Any]) -> None:

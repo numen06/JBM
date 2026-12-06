@@ -1,4 +1,10 @@
+import asyncio
 import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -13,6 +19,46 @@ from jbm_cluster_py.common.operation_audit import (
     safe_values,
 )
 from jbm_cluster_py.common.security_audit import audit_digest
+
+
+@pytest.mark.asyncio
+async def test_dedicated_spool_persists_with_shared_workers_busy(tmp_path, monkeypatch):
+    request = ContextVar("request")
+    calls = []
+
+    @contextmanager
+    def timing(phase, **kwargs):
+        calls.append((phase, request.get(), "queued_at" in kwargs))
+        yield
+
+    auditor = OperationAuditor(Config(tmp_path), record_timing=timing, isolate_spool_writes=True)
+    monkeypatch.setattr(auditor, "prepare", lambda: auditor.directory.mkdir(parents=True))
+    monkeypatch.setattr(auditor, "_flush_loop", AsyncMock())
+    loop = asyncio.get_running_loop()
+    shared_pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(shared_pool)
+    await auditor.start()
+    release = threading.Event()
+    occupied = loop.run_in_executor(shared_pool, release.wait)
+    token = request.set("test-request")
+    event = {"eventId": "timed", "phase": "START"}
+    try:
+        await asyncio.wait_for(auditor.record(event), 2)
+        assert json.loads((auditor.directory / "timed.json").read_text()) == event
+        expected = [
+            ("START", "test-request", False),
+            ("START_SPOOL", "test-request", True),
+            ("START_FILE_SYNC", "test-request", False),
+        ]
+        if os.name != "nt":
+            expected.append(("START_DIRECTORY_SYNC", "test-request", False))
+        assert calls == expected
+        assert not occupied.done()
+    finally:
+        request.reset(token)
+        release.set()
+        await occupied
+        await auditor.stop()
 
 
 @pytest.mark.asyncio

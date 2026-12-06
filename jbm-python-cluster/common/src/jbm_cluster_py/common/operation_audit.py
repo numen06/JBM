@@ -11,8 +11,9 @@ import time
 import uuid
 import tempfile
 import threading
-from contextlib import asynccontextmanager
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 
 from .admin_security import (
@@ -236,7 +237,7 @@ def operation_result(status, raw):
 
 
 class OperationAuditor:
-    def __init__(self, config, *, source_role=None):
+    def __init__(self, config, *, source_role=None, record_timing=None, isolate_spool_writes=False):
         from jbm_cluster_py.integrations.kafka import KafkaClient
         # Hosts can keep their own business configuration/discovery. This small,
         # read-only deployment secret contains only the shared audit transports
@@ -248,6 +249,9 @@ class OperationAuditor:
         self.config = config
 
         self.enabled = config.get("jbm.security-audit.enabled", False) is True
+        self.record_timing = record_timing or (lambda _phase, **_: nullcontext())
+        self.isolate_spool_writes = isolate_spool_writes
+        self._spool_executor = None
         self.service = os.getenv("JBM_AUDIT_SERVICE_NAME") or config.service_name
         self.admin_access = AdminAccessPolicy(config.get("jbm.admin-access", {}) or {})
         self.policy_store = AdminPolicyStore(config)
@@ -291,10 +295,14 @@ class OperationAuditor:
         if not self.enabled:
             return
         self.prepare()
+        if self.isolate_spool_writes:
+            self._spool_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="operation-audit-spool")
+            await asyncio.get_running_loop().run_in_executor(self._spool_executor, self.directory.is_dir)
         self.task = asyncio.create_task(self._flush_loop())
 
     def _write(self, event, *, directory=None):
         directory = directory or self.directory
+        phase = "START" if event.get("phase") == "START" else "RESULT"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         raw = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode()
         if len(json.dumps(event, ensure_ascii=True, separators=(",", ":")).encode()) > 60000:
@@ -305,7 +313,8 @@ class OperationAuditor:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(raw)
                 stream.flush()
-                os.fsync(stream.fileno())
+                with self.record_timing(phase + "_FILE_SYNC"):
+                    os.fsync(stream.fileno())
             if os.name != "nt":
                 os.chmod(temporary, 0o400)
             try:
@@ -318,21 +327,34 @@ class OperationAuditor:
         if os.name != "nt":
             fd = os.open(directory, os.O_RDONLY)
             try:
-                os.fsync(fd)
+                with self.record_timing(phase + "_DIRECTORY_SYNC"):
+                    os.fsync(fd)
             finally:
                 os.close(fd)
         if path.read_bytes() != raw:
             raise ValueError("业务审计暂存回读失败")
 
     async def record(self, event):
-        if self.enabled:
+        if not self.enabled:
+            return
+        phase = "START" if event.get("phase") == "START" else "RESULT"
+        with self.record_timing(phase):
             if len(json.dumps(event, ensure_ascii=True).encode()) > 55000:
                 event = {
                     **event,
                     "submittedChanges": {"content": "[内容过长，仅保留操作对象和结果]"},
                 }
+            enqueued = time.perf_counter()
+
+            def write():
+                with self.record_timing(phase + "_SPOOL", queued_at=enqueued):
+                    self._write(event)
+
             try:
-                await asyncio.to_thread(self._write, event)
+                if self._spool_executor is None:
+                    await asyncio.to_thread(write)
+                else:
+                    await asyncio.get_running_loop().run_in_executor(self._spool_executor, copy_context().run, write)
                 self.last_spool_error = False
             except OSError:
                 self.last_spool_error = True
@@ -458,6 +480,9 @@ class OperationAuditor:
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+        if self._spool_executor is not None:
+            await asyncio.to_thread(self._spool_executor.shutdown)
+            self._spool_executor = None
         await self.kafka.stop()
         await self.receipts.stop()
         if getattr(self, "sync_receipts", None) is not None:
@@ -770,10 +795,10 @@ class OperationAuditMiddleware:
             current_operation.reset(marker)
 
 
-def install_operation_audit(app, config):
+def install_operation_audit(app, config, *, record_timing=None, isolate_spool_writes=False):
     if getattr(app.state, "operation_audit", None) is not None:
         return app.state.operation_audit
-    auditor = OperationAuditor(config)
+    auditor = OperationAuditor(config, record_timing=record_timing, isolate_spool_writes=isolate_spool_writes)
     app.state.operation_audit = auditor
     previous = app.router.lifespan_context
 

@@ -51,6 +51,30 @@ def test_polling_and_refresh_do_not_extend_human_idle_deadline(clock, root, limi
     asyncio.run(exercise())
 
 
+def test_userinfo_reads_each_session_key_once(monkeypatch):
+    async def exercise():
+        async with backends() as (cache, _):
+            auth = service(cache, Terminals())
+            token = (await login(auth, 'web'))['access_token']
+            access_key = 'access:' + _hash_token(token)
+            original = cache.get_json
+            access = await original(access_key)
+            family_keys = {'session_policy:' + access['familyId'],
+                           'refresh_family_revoked:' + access['familyId']}
+            observed = []
+
+            async def track(key):
+                if key in family_keys or key == access_key:
+                    observed.append(key)
+                return await original(key)
+
+            monkeypatch.setattr(cache, 'get_json', track)
+            assert (await auth.userinfo(token))['userId'] == 7
+            assert sorted(observed) == sorted([access_key, *family_keys])
+
+    asyncio.run(exercise())
+
+
 def test_human_activity_extends_idle_but_neither_refresh_nor_activity_extends_twelve_hours(clock):
     async def exercise():
         async with backends() as (cache, _):

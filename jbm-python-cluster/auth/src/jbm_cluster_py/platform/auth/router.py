@@ -598,7 +598,12 @@ async def _userinfo(request: Request, auth_service: AuthService) -> JSONResponse
     if not token:
         return JSONResponse(status_code=401, content=fail(None, "未提供access_token", 401))
     try:
-        return JSONResponse(status_code=200, content=ok(await auth_service.userinfo(token)))
+        result = getattr(request.state, "oauth2_userinfo_result", None)
+        if isinstance(result, (AuthError, JwtError)):
+            raise result
+        if result is None:
+            result = await auth_service.userinfo(token)
+        return JSONResponse(status_code=200, content=ok(result))
     except AuthError as exc:
         logger.warning("Userinfo authentication rejected: code=%s reason=%s", exc.code, str(exc))
         if exc.code >= 500:
@@ -645,7 +650,7 @@ def _add_login_context(form: dict[str, Any], request: Request) -> None:
 def _bearer_token(request: Request) -> str:
     auth_header = request.headers.get("authorization") or ""
     if auth_header.lower().startswith("bearer "):
-        return auth_header.split(None, 1)[1].strip()
+        return auth_header[7:].strip()
     return ""
 
 

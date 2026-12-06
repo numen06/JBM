@@ -106,22 +106,28 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.middleware("http")
     async def management_source(request: Request, call_next):
         header = request.headers.get("authorization", "")
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        userinfo_request = request.url.path == "/oauth2/userinfo"
         identity = {}
-        if header.lower().startswith("bearer "):
+        if token:
             try:
-                identity = await auth_service.userinfo(header[7:])
+                identity = await auth_service.userinfo(token)
                 # Userinfo validates credentials for resource-service RPCs; each
                 # resource enforces the original management-terminal source.
-                if request.url.path != "/oauth2/userinfo":
+                if userinfo_request:
+                    request.state.oauth2_userinfo_result = identity
+                else:
                     auth_service.admin_access.require(identity, source_ip(request.client.host if request.client else "", request.headers, auth_service.admin_access.proxies))
             except HTTPException as exc:
                 code = getattr(exc, "status_code", getattr(exc, "code", 401))
                 from jbm_cluster_py.common.operation_audit import record_denied_operation
                 await record_denied_operation(app, request, identity, code)
                 return attach_audit_actor(JSONResponse(status_code=code, content={"success": False, "code": code, "message": exc.detail, "result": None}), identity)
-            except (AuthError, JwtError):
+            except (AuthError, JwtError) as exc:
                 # Public login/bootstrap endpoints must still work with a stale
                 # browser token. Protected handlers keep their own validation.
+                if userinfo_request:
+                    request.state.oauth2_userinfo_result = exc
                 identity = {}
         request.state.identity = identity
         response = await call_next(request)

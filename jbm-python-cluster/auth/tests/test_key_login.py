@@ -157,7 +157,7 @@ def login(client, proof, kind="PASSKEY", **overrides):
     )
 
 
-def test_passkey_full_oauth_session_and_replay(client):
+def test_passkey_full_oauth_session_and_replay(client, caplog):
     authenticator = Authenticator()
     bind(client, authenticator)
     challenge = options(client)
@@ -189,6 +189,17 @@ def test_passkey_full_oauth_session_and_replay(client):
     assert user.json()["result"]["username"] == "admin"
     assert "ACTION_SAVE" in user.json()["result"]["permissions"]
     assert login(client, proof).status_code == 401
+
+    async def remove_key():
+        async with client.app.state.repository.engine.begin() as connection:
+            await connection.execute(text("DELETE FROM base_auth_credential"))
+
+    client.portal.call(remove_key)
+    removed = client.get(
+        "/oauth2/userinfo", headers={"Authorization": "Bearer " + token.json()["access_token"]}
+    )
+    assert removed.status_code == 401
+    assert "登录密钥已移除" in caplog.text
 
 
 def test_jbm_admin_user_id_zero_can_bind_existing_key(client):

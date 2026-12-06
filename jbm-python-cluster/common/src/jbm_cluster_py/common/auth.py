@@ -116,7 +116,9 @@ class UserInfoAuthClient:
             raise PermissionError(str(body.get("message") or "访问令牌无效"))
         return identity
 
-    async def authenticate_request(self, request: Request, service: str) -> dict[str, Any]:
+    async def authenticate_request(
+        self, request: Request, service: str, *, building_project: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Same Bearer contract for all terminals; API-key proofs use a separate credential path."""
         if not self.enabled:
             return await self.authenticate(request.headers.get("authorization"))
@@ -159,6 +161,8 @@ class UserInfoAuthClient:
                 signature=headers.get("X-Signature", ""),
                 bodyHash=hashlib.sha256(raw).hexdigest(),
             )
+        if building_project is not None and not signed:
+            body["buildingProject"] = {"tenant": building_project[0], "project": building_project[1]}
         try:
             if self.access_checker:
                 result = await self.access_checker(body, authorization)
@@ -182,6 +186,8 @@ class UserInfoAuthClient:
             if result.get("allowed") is not True or not isinstance(result.get("identity"), dict):
                 raise HTTPException(403, "未获准访问此接口")
             request.state.jbm_access_identity = result["identity"]
+            if building_project is not None:
+                request.state.jbm_project_proof = result.get("projectScopeProof")
             return result["identity"]
         except (httpx.HTTPError, ValueError, ConnectionError):
             raise HTTPException(503, "统一鉴权服务不可用") from None

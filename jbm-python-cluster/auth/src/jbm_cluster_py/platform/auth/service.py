@@ -12,7 +12,7 @@ import io
 import random
 import re
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from weakref import WeakValueDictionary
 from datetime import datetime, timezone
@@ -1278,11 +1278,11 @@ class AuthService:
 
     async def userinfo(self, token: str) -> dict[str, Any]:
         claims = self.signer.verify(token)
-        await self._require_active_access(token, claims)
-        role_context = await self._current_role_context(claims)
-        permissions = await self._permissions_for_claims(claims, role_context)
-        state = await self.cache.get_json("access:" + _hash_token(token)) or {}
-        policy = await self._session_policy(state) if state.get("familyId") else None
+        identity_reads = getattr(self.repository, "identity_reads", nullcontext)
+        async with identity_reads():
+            state, policy = await self._require_active_access(token, claims)
+            role_context = await self._current_role_context(claims)
+            permissions = await self._permissions_for_claims(claims, role_context)
         if policy and policy["isRoot"] != bool(role_context[1]):
             policy["isRoot"] = bool(role_context[1])
             await self._save_session_policy(state["familyId"], policy)
@@ -1567,36 +1567,38 @@ class AuthService:
             return
         raise AuthError("无权限访问", 403)
 
-    async def _current_role_context(self, claims: Mapping[str, Any]) -> tuple[list[str], bool]:
+    async def _current_role_context(self, claims: Mapping[str, Any]) -> tuple[list[str], bool, list[int]]:
         if claims.get("user_id") is None:
-            return [], False
+            return [], False, []
         rows = await self.repository.user_roles(
             int(claims["user_id"]), int(claims.get("app_id") or 0), int(claims.get("tenant_id") or 0),
         )
         codes = sorted({str(row["role_code"]) for row in rows if row.get("role_code")})
         # Keep the legacy admin rule, but never reuse a historical role-1 grant.
-        root = str(claims.get("username") or "").lower() == "admin" or any(
-            int(row.get("role_id") or 0) == 1 for row in rows
-        )
-        return codes, root
+        direct_role_ids = [int(row["role_id"]) for row in rows if row.get("role_id") is not None]
+        root = str(claims.get("username") or "").lower() == "admin" or 1 in direct_role_ids
+        return codes, root, direct_role_ids
 
     async def _permissions_for_claims(
-        self, claims: Mapping[str, Any], role_context: tuple[list[str], bool] | None = None,
+        self, claims: Mapping[str, Any], role_context: tuple[list[str], bool, list[int]] | None = None,
     ) -> list[str]:
         raw_user_id = claims.get("user_id")
         if raw_user_id is None:
             return sorted(_scope_codes(claims.get("scope")))
         user_id = int(raw_user_id)
-        _, root = role_context if role_context is not None else await self._current_role_context(claims)
+        _, root, direct_role_ids = role_context if role_context is not None else await self._current_role_context(claims)
         rows = await self.repository.user_authorities(
             user_id,
             root,
             int(claims.get("app_id") or 0),
             int(claims.get("tenant_id") or 0),
+            direct_role_ids=direct_role_ids,
         )
         return [str(item) for item in rows if item]
 
-    async def _require_active_access(self, token: str, claims: Mapping[str, Any]) -> None:
+    async def _require_active_access(
+        self, token: str, claims: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         jti = str(claims.get("jti") or "")
         if jti and await self.cache.get_json("revoked:" + jti):
             raise AuthError("token已失效", 401)
@@ -1605,22 +1607,36 @@ class AuthService:
             raise AuthError("客户端已失效", 401)
         if claims.get("user_id") is None and not _scope_codes(claims.get("scope")) <= _scope_codes(client.get("allowedScopes") or client.get("scopeModules") or "all"):
             raise AuthError("客户端scope授权已失效", 403, "invalid_scope")
+        state, policy = {}, None
         if claims.get("user_id") is not None:
             state = await self.cache.get_json("access:" + _hash_token(token))
             if not state or str(state.get("jti") or "") != jti:
                 raise AuthError("登录会话已失效", 401)
-            if state.get("familyId") and await self.cache.get_json("refresh_family_revoked:" + str(state["familyId"])):
-                raise AuthError("登录会话已失效", 401)
             if state.get("familyId"):
-                await self._check_session_policy(state)
-            user = await self.repository.find_user(int(claims["user_id"]))
-            if not user or not user_is_active(user):
-                raise AuthError("用户已被禁用", 403)
-            await self._require_account_active(state)
+                policy = await self._check_session_policy(state)
+            user = await self._require_session_identity(int(claims["user_id"]), state)
             if str(user.get("user_name") or "") != "admin":
                 tenant_id = int(user.get("company_id") or 0)
                 if tenant_id != int(claims.get("tenant_id") or 0) or not await self.repository.tenant_app_enabled(tenant_id, int(claims.get("app_id") or 0)):
                     raise AuthError("租户应用授权已失效", 403)
+        return state, policy
+
+    async def _require_session_identity(self, user_id: int, state: Mapping[str, Any]) -> dict[str, Any]:
+        lookup = getattr(self.repository, "find_session_identity", None)
+        account_name = str(state.get("account") or "")
+        if lookup is not None and account_name:
+            account_type = str(state.get("accountType") or infer_account_type(account_name))
+            credential_id = state.get("credentialId")
+            user, account, credential = await lookup(user_id, account_name, account_type, self.account_domain, credential_id)
+            if not user or not user_is_active(user):
+                raise AuthError("用户已被禁用", 403)
+            await self._require_session_account(state, account, credential, credential_loaded=bool(credential_id))
+            return user
+        user = await self.repository.find_user(user_id)
+        if not user or not user_is_active(user):
+            raise AuthError("用户已被禁用", 403)
+        await self._require_account_active(state)
+        return user
 
     async def _require_account_active(self, state: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         # Old sessions without an account reference remain compatible. New
@@ -1628,14 +1644,29 @@ class AuthService:
         account_name = str(state.get("account") or "")
         if not account_name:
             return
-        account = await self.repository.find_account(
-            account_name, str(state.get("accountType") or infer_account_type(account_name)), self.account_domain,
-        )
+        account_type = str(state.get("accountType") or infer_account_type(account_name))
+        credential_id = state.get("credentialId")
+        lookup = getattr(self.repository, "find_account_with_credential", None)
+        credential_loaded = bool(credential_id and lookup is not None)
+        if credential_loaded:
+            account, credential = await lookup(account_name, account_type, self.account_domain, credential_id)
+        else:
+            account = await self.repository.find_account(account_name, account_type, self.account_domain)
+            credential = None
+        return await self._require_session_account(state, account, credential, credential_loaded=credential_loaded)
+
+    async def _require_session_account(
+        self, state: Mapping[str, Any], account: Optional[dict[str, Any]], credential: Optional[dict[str, Any]],
+        *, credential_loaded: bool,
+    ) -> dict[str, Any]:
         if not account or int(account.get("status") or 0) != 1 or int(account.get("user_id") or 0) != int(state.get("userId") or 0):
             raise AuthError("帐号已被禁用", 403)
         if state.get("accountVersion") and not hmac.compare_digest(str(state["accountVersion"]), _account_version(account)):
             raise AuthError("帐号凭证已变更，请重新登录", 401, "invalid_grant")
-        await self.key_login.require_active_session(state, account)
+        if credential_loaded:
+            self.key_login.require_session_credential(state, account, credential)
+        else:
+            await self.key_login.require_active_session(state, account)
         return dict(account)
 
     def openid_configuration(self) -> dict[str, Any]:
@@ -2223,7 +2254,8 @@ class AuthService:
         role_ids = {int(row["role_id"]) for row in roles if row.get("role_id") is not None}
         root = username == "admin" or 1 in role_ids
         self._require_admin_source({"username": username, "roles": role_codes, "admin": root}, login_context)
-        permissions = await self.repository.user_authorities(user_id, root, app_id, tenant_id)
+        permissions = await self.repository.user_authorities(user_id, root, app_id, tenant_id,
+                                                            direct_role_ids=sorted(role_ids))
         now = int(time.time())
         refresh_token = secrets.token_urlsafe(36)
         refresh_hash = _hash_token(refresh_token)

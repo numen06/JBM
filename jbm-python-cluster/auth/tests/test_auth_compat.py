@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -306,9 +306,10 @@ async def test_permission_lookup_accepts_legacy_root_user_id_zero() -> None:
             return [{"role_id": 1, "role_code": "root"}]
 
         async def user_authorities(
-            self, user_id: int, root: bool, app_id: int, tenant_id: int
+            self, user_id: int, root: bool, app_id: int, tenant_id: int, *, direct_role_ids: list[int]
         ) -> list[str]:
             assert (user_id, root, app_id, tenant_id) == (0, True, 1000, 2000)
+            assert direct_role_ids == [1]
             return ["ACTION_SAVE"]
 
     service = AuthService(
@@ -668,7 +669,21 @@ def test_password_refresh_userinfo_and_client_credentials(tmp_path: Path) -> Non
         assert "permissions" not in claims
         assert len(token["access_token"]) < 4096
 
-        userinfo = client.get("/oauth2/userinfo", headers={"Authorization": "Bearer " + token["access_token"]})
+        checkouts = []
+        engine = client.app.state.repository.engine.sync_engine
+
+        def record_checkout(_dbapi, _record, _proxy):
+            checkouts.append(1)
+
+        event.listen(engine, "checkout", record_checkout)
+        try:
+            identity_headers = {"Authorization": "Bearer " + token["access_token"]}
+            userinfo = client.get("/oauth2/userinfo", headers=identity_headers)
+            assert len(checkouts) == 1
+            next_identity = client.post("/oauth2/userinfo", headers=identity_headers)
+            assert next_identity.json()["result"] == userinfo.json()["result"] and len(checkouts) == 2
+        finally:
+            event.remove(engine, "checkout", record_checkout)
         assert userinfo.json()["result"]["userId"] == 2057849052900044802
         assert userinfo.json()["result"]["clientId"] == "JBM"
         assert "tenantId" in userinfo.json()["result"]

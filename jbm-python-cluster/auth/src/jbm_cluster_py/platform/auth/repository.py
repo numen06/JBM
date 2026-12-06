@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import hashlib
 import logging
 import secrets
 import time
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
 
-from sqlalchemy import inspect, text
+from sqlalchemy import bindparam, inspect, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from jbm_cluster_py.integrations.database import configured_database_url, require_tables
@@ -37,6 +41,13 @@ def _row_dict(row: Any) -> Optional[dict[str, Any]]:
     return dict(row._mapping)
 
 
+@dataclass
+class _IdentityReadScope:
+    owner: asyncio.Task | None
+    resources: AsyncExitStack
+    connection: AsyncConnection | None = None
+
+
 class AuthRepository:
     def __init__(self, database_config: Mapping[str, Any]) -> None:
         database_url = configured_database_url(database_config) or "sqlite+aiosqlite:///./data/jbm-python-cluster.db"
@@ -44,13 +55,19 @@ class AuthRepository:
         self.security_audit = None
         self._sqlite = database_url.startswith("sqlite+aiosqlite:///")
         self._authority_relation_app_columns: tuple[bool, bool] | None = None
+        self._client_app_columns: frozenset[str] | None = None
+        self._identity_scope: ContextVar[_IdentityReadScope | None] = ContextVar("identity_read_scope", default=None)
         if self._sqlite:
             db_path = database_url.replace("sqlite+aiosqlite:///", "", 1)
             if db_path and not db_path.startswith(":"):
                 Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.engine: AsyncEngine = create_async_engine(
-            database_url, pool_pre_ping=True, poolclass=NullPool
-        )
+        if self._sqlite:
+            self.engine: AsyncEngine = create_async_engine(database_url, poolclass=NullPool)
+        else:
+            self.engine = create_async_engine(
+                database_url, pool_pre_ping=True, pool_recycle=120,
+                pool_size=5, max_overflow=5, pool_timeout=3,
+            )
 
     async def start(self) -> None:
         if not self._sqlite:
@@ -62,6 +79,27 @@ class AuthRepository:
 
     async def stop(self) -> None:
         await self.engine.dispose()
+
+    @asynccontextmanager
+    async def identity_reads(self):
+        """Use one pool checkout for the current identity's SQL reads."""
+        async with AsyncExitStack() as resources:
+            token = self._identity_scope.set(_IdentityReadScope(asyncio.current_task(), resources))
+            try:
+                yield
+            finally:
+                self._identity_scope.reset(token)
+
+    @asynccontextmanager
+    async def identity_connection(self):
+        scope = self._identity_scope.get()
+        if scope is None or scope.owner is not asyncio.current_task():
+            async with self.engine.connect() as connection:
+                yield connection
+            return
+        if scope.connection is None:
+            scope.connection = await scope.resources.enter_async_context(self.engine.connect())
+        yield scope.connection
 
     async def password_age(self, account, now):
         """Only a real password change resets age; profile edits cannot extend it."""
@@ -253,12 +291,21 @@ class AuthRepository:
                 "terminalClients": {},
                 "oidc": {"enabled": False},
             }
-        async with self.engine.connect() as conn:
-            if await conn.run_sync(lambda sync_conn: inspect(sync_conn).has_table("base_app")):
-                columns = {
-                    column["name"]
-                    for column in await conn.run_sync(lambda sync_conn: inspect(sync_conn).get_columns("base_app"))
-                }
+        async with self.identity_connection() as conn:
+            columns = self._client_app_columns
+            if columns is None:
+                def app_columns(sync_conn):
+                    schema = inspect(sync_conn)
+                    if not schema.has_table("base_app"):
+                        return None
+                    return frozenset(column["name"] for column in schema.get_columns("base_app"))
+
+                columns = await conn.run_sync(app_columns)
+                if not self._sqlite:
+                    # Cache only the shape of the schema. Every credential,
+                    # account and authorization decision still uses live data.
+                    self._client_app_columns = columns
+            if columns is not None:
                 website_expr = "website" if "website" in columns else "NULL AS website"
                 extend_data_expr = "extend_data" if "extend_data" in columns else "NULL AS extend_data"
                 row = (
@@ -361,25 +408,72 @@ class AuthRepository:
         ]
 
     async def find_account(self, username: str, account_type: str, domain: str) -> Optional[dict[str, Any]]:
-        async with self.engine.connect() as conn:
+        account, _ = await self._find_account(username, account_type, domain)
+        return account
+
+    async def find_account_with_credential(
+        self, username: str, account_type: str, domain: str, credential_id: str,
+    ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        return await self._find_account(username, account_type, domain, credential_id)
+
+    async def _find_account(
+        self, username: str, account_type: str, domain: str, credential_id: str | None = None,
+    ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        _, account, credential = await self._read_session_rows(username, account_type, domain, credential_id)
+        return account, credential
+
+    async def find_session_identity(
+        self, user_id: int, username: str, account_type: str, domain: str, credential_id: str | None,
+    ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        return await self._read_session_rows(username, account_type, domain, credential_id, user_id=user_id)
+
+    async def _read_session_rows(
+        self, username: str, account_type: str, domain: str, credential_id: str | None, *, user_id: int | None = None,
+    ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        params = {"account": username, "account_type": account_type, "domain": domain}
+        account_match = "a.account = :account AND a.account_type = :account_type AND a.domain = :domain"
+        source = "base_account a"
+        condition = account_match
+        user_fields = ("user_id", "user_name", "company_id", "status", "close_time")
+        fields = ""
+        join = ""
+        if user_id is not None:
+            params["user_id"] = user_id
+            source = f"base_user u LEFT JOIN base_account a ON {account_match}"
+            condition = "u.user_id = :user_id"
+            fields = "".join(f", u.{field} AS session_{field}" for field in user_fields)
+        if credential_id:
+            params["credential_id"] = credential_id
+            fields += ", k.user_id AS key_user_id, k.kind AS key_kind, k.data AS key_data, k.created_at AS key_created_at"
+            join = "LEFT JOIN base_auth_credential k ON k.id = :credential_id"
+        async with self.identity_connection() as conn:
             row = (
                 await conn.execute(
                     text(
-                        """
-                        SELECT account_id, user_id, account, password, account_type, status, domain,
-                               must_change_password, update_time
-                        FROM base_account
-                        WHERE account = :account AND account_type = :account_type AND domain = :domain
+                        f"""
+                        SELECT a.account_id, a.user_id, a.account, a.password, a.account_type, a.status, a.domain,
+                               a.must_change_password, a.update_time{fields}
+                        FROM {source} {join}
+                        WHERE {condition}
                         LIMIT 1
                         """
                     ),
-                    {"account": username, "account_type": account_type, "domain": domain},
+                    params,
                 )
             ).first()
-        return _row_dict(row)
+        account = _row_dict(row)
+        if not account:
+            return None, None, None
+        user = {field: account.pop(f"session_{field}") for field in user_fields} if user_id is not None else None
+        credential = None
+        if credential_id:
+            key = {field: account.pop(f"key_{field}") for field in ("user_id", "kind", "data", "created_at")}
+            if key["user_id"] is not None:
+                credential = key
+        return user, account if account["account_id"] is not None else None, credential
 
     async def find_user(self, user_id: int) -> Optional[dict[str, Any]]:
-        async with self.engine.connect() as conn:
+        async with self.identity_connection() as conn:
             row = (
                 await conn.execute(
                     text(
@@ -624,7 +718,7 @@ class AuthRepository:
             params["app_id"] = app_id
         if tenant_id is not None:
             tenant_clause = " AND (ru.tenant_id IS NULL OR ru.tenant_id = :tenant_id)"
-        async with self.engine.connect() as conn:
+        async with self.identity_connection() as conn:
             rows = (
                 await conn.execute(
                     text(
@@ -644,7 +738,7 @@ class AuthRepository:
         return [dict(row) for row in rows]
 
     async def tenant_app_enabled(self, tenant_id: int, app_id: int) -> bool:
-        async with self.engine.connect() as conn:
+        async with self.identity_connection() as conn:
             enabled = (
                 await conn.execute(
                     text(
@@ -669,7 +763,7 @@ class AuthRepository:
         visiting.add(role_id)
         if role_id not in expanded:
             expanded.append(role_id)
-        async with self.engine.connect() as conn:
+        async with self.identity_connection() as conn:
             row = (
                 await conn.execute(
                     text("SELECT parent_id FROM base_role WHERE role_id = :role_id"),
@@ -687,13 +781,15 @@ class AuthRepository:
         root: bool,
         app_id: int | None = None,
         tenant_id: int | None = None,
+        *,
+        direct_role_ids: list[int] | None = None,
     ) -> list[str]:
         app_clause = "" if app_id is None else " AND (app_id IS NULL OR app_id = :app_id)"
         params: dict[str, Any] = {"user_id": user_id}
         if app_id is not None:
             params["app_id"] = app_id
-        async with self.engine.connect() as conn:
-            if root:
+        if root:
+            async with self.identity_connection() as conn:
                 rows = (
                     await conn.execute(
                         text("SELECT authority FROM base_authority WHERE status = 1 AND api_id IS NULL" + app_clause),
@@ -702,10 +798,12 @@ class AuthRepository:
                 ).mappings().all()
                 return sorted({str(row["authority"]) for row in rows if row.get("authority")})
 
-        roles = await self.user_roles(user_id, app_id, tenant_id)
-        role_ids = await self.expanded_role_ids([int(row["role_id"]) for row in roles])
+        if direct_role_ids is None:
+            roles = await self.user_roles(user_id, app_id, tenant_id)
+            direct_role_ids = [int(row["role_id"]) for row in roles]
+        role_ids = await self.expanded_role_ids(direct_role_ids)
         authorities: set[str] = set()
-        async with self.engine.connect() as conn:
+        async with self.identity_connection() as conn:
             if self._authority_relation_app_columns is None:
                 role_relation_columns = {
                     column["name"]
@@ -734,7 +832,7 @@ class AuthRepository:
                 if user_has_app_id
                 else ""
             )
-            for role_id in role_ids:
+            if role_ids:
                 rows = (
                     await conn.execute(
                         text(
@@ -742,13 +840,13 @@ class AuthRepository:
                             SELECT a.authority
                             FROM base_authority_role rp
                             INNER JOIN base_authority a ON rp.authority_id = a.authority_id
-                            WHERE rp.role_id = :role_id AND a.status = 1
+                            WHERE rp.role_id IN :role_ids AND a.status = 1
                               AND (rp.expire_time IS NULL OR rp.expire_time > CURRENT_TIMESTAMP)
                               AND (:app_id IS NULL OR (a.app_id IS NULL OR a.app_id = :app_id))
                             """
                             + role_app_clause
-                        ),
-                        {"role_id": role_id, "app_id": app_id},
+                        ).bindparams(bindparam("role_ids", expanding=True)),
+                        {"role_ids": role_ids, "app_id": app_id},
                     )
                 ).mappings().all()
                 authorities.update(str(row["authority"]) for row in rows if row.get("authority"))

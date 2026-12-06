@@ -22,6 +22,74 @@ from jbm_cluster_py.platform.center.modules.governance.application.request_acces
 )
 
 
+@pytest.mark.asyncio
+async def test_bearer_identity_and_live_api_lookup_overlap_and_honor_route_status():
+    catalog_started = asyncio.Event()
+    auth_started = asyncio.Event()
+    identity = {"userId": 42, "tenantId": 1, "username": "admin", "admin": True}
+    route = {"api_id": 3, "status": 1}
+
+    async def authenticate(token):
+        auth_started.set()
+        await catalog_started.wait()
+        return identity
+
+    async def api(*args):
+        catalog_started.set()
+        await auth_started.wait()
+        return route
+
+    service = RequestAccessService(None, None, SimpleNamespace(authenticate=authenticate))
+    service.api = api
+    request = {"service": "iot-platform", "method": "POST", "path": "/device/12/properties/set"}
+    assert (await asyncio.wait_for(service.check(request, "Bearer user"), timeout=1))["allowed"]
+    route["status"] = 0
+    with pytest.raises(HTTPException, match="接口已停用"):
+        await service.check(request, "Bearer user")
+
+@pytest.mark.asyncio
+async def test_iot_project_proof_checks_both_routes_with_one_identity(monkeypatch):
+    cache = {}
+
+    async def store(key, value, *, ex, nx):
+        assert ex == 10 and nx
+        cache[key] = value
+        return True
+
+    async def consume(key):
+        return cache.pop(key, None)
+
+    identity = {"userId": 42, "tenantId": 1, "username": "admin", "admin": True}
+    authenticate = AsyncMock(return_value=identity)
+    redis = SimpleNamespace(client=SimpleNamespace(set=store, getdel=consume))
+    service = RequestAccessService(None, redis, SimpleNamespace(authenticate=authenticate))
+    service.api = AsyncMock(return_value=None)
+    decisions = []
+    monkeypatch.setattr(
+        "jbm_cluster_py.platform.center.modules.governance.application.request_access.authorize_api",
+        lambda *args: decisions.append(args),
+    )
+    original = {"service": "iot-platform", "method": "POST", "path": "/device/12/properties/set",
+                "buildingProject": {"tenant": "1", "project": "12"}}
+    target = {"service": "smart-building-app", "method": "GET", "path": "/api/v1/building/project-scope",
+              "query": "projectId=12", "tenant": "1"}
+    result = await service.check(original, "Bearer user-token")
+    proof = "Bearer " + result["projectScopeProof"]
+    with pytest.raises(PermissionError):
+        await service.check({**target, "path": "/api/v1/building/overview"}, proof)
+    assert await service.check(target, proof) == {"allowed": True, "identity": identity}
+    with pytest.raises(PermissionError):
+        await service.check(target, proof)
+    authenticate.assert_awaited_once_with("Bearer user-token")
+    assert [args[:3] for args in decisions] == [
+        ("iot-platform", "POST", "/device/12/properties/set"),
+        ("smart-building-app", "GET", "/api/v1/building/project-scope"),
+    ]
+    result = await service.check(original, "Bearer user-token")
+    with pytest.raises(PermissionError):
+        await service.check({**target, "query": "projectId=13"}, "Bearer " + result["projectScopeProof"])
+
+
 class Nonces:
     def __init__(self):
         self.used = set()

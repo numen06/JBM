@@ -49,7 +49,7 @@ class Repository:
     async def user_roles(self, *args):
         return [{"role_id": 10, "role_code": "reader"}]
 
-    async def user_authorities(self, *args):
+    async def user_authorities(self, *args, direct_role_ids=None):
         return ["READ"]
 
 
@@ -395,7 +395,7 @@ def test_role_revocation_removes_stale_root_and_updates_userinfo_roles():
         async def user_roles(self, *args):
             return list(self.roles)
 
-        async def user_authorities(self, user_id, root, *args):
+        async def user_authorities(self, user_id, root, *args, direct_role_ids=None):
             return ["ALL"] if root else ["READ"]
 
     async def exercise():

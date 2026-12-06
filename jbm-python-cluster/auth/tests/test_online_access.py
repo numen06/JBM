@@ -39,7 +39,7 @@ def test_permission_revocation_denies_existing_token_and_menu_does_not_grant_mut
         async def user_roles(self, *args):
             return [{'role_id': 2, 'role_code': 'platform_operator'}]
 
-        async def user_authorities(self, *args):
+        async def user_authorities(self, *args, direct_role_ids=None):
             return self.grants
 
     repo = MutablePermissions()
@@ -62,7 +62,7 @@ def test_permission_revocation_denies_existing_token_and_menu_does_not_grant_mut
 
 def test_session_menu_and_actions_do_not_elevate_tenant_to_platform_monitor():
     class TenantWithActions(Repository):
-        async def user_authorities(self, *args):
+        async def user_authorities(self, *args, direct_role_ids=None):
             return ['MENU_onlineUsers', 'ACTION_monitor:online:forceLogout', 'ACTION_monitor:online:logout']
 
     auth = service(TokenCache(RedisClient({'enabled': False})), TenantWithActions())
