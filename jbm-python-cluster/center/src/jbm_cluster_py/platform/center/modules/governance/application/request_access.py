@@ -6,6 +6,8 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
+import os
 import re
 import secrets
 import time
@@ -30,6 +32,9 @@ from jbm_cluster_py.common.api_access import (
     tenant_administration_api,
     tenant_audit_api,
 )
+from jbm_cluster_py.common.shared_session import session_request_id
+
+logger = logging.getLogger(__name__)
 
 PROJECT_SCOPE_PATH = "/api/v1/building/project-scope"
 PROJECT_PROOF_PREFIX = "jbm-project-scope."
@@ -37,14 +42,28 @@ PROJECT_PROOF_PREFIX = "jbm-project-scope."
 class RequestAccessService:
     def __init__(self, repository: Any, redis: Any, auth: Any):
         self.repository, self.redis, self.auth = repository, redis, auth
+        self.fast_control_device = os.getenv("JBM_FAST_CONTROL_DEVICE", "")
+        self.control_grants = None
+        if self.fast_control_device:
+            from .control_grants import ControlGrants
+            self.control_grants = ControlGrants(repository.engine, auth, redis)
 
     async def api(self, service: str, method: str, path: str) -> dict[str, Any] | None:
+        path, method = normalized_path(path), method.upper()
+        root = "/" + path.lstrip("/").split("/", 1)[0]
+        prefix = root.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "/%"
         async with self.repository.engine.connect() as conn:
             rows = (
                 (
                     await conn.execute(
-                        text("SELECT * FROM base_api WHERE service_id=:service"),
-                        {"service": service},
+                        # Keep parameterized routes anywhere in the path, including
+                        # disabled rules that may override a more general grant.
+                        text("""
+                            SELECT api_id, path, request_method, status, is_open
+                            FROM base_api WHERE service_id=:service
+                              AND (path=:root OR path LIKE :prefix ESCAPE '!' OR path LIKE '%{%')
+                            """),
+                        {"service": service, "root": root, "prefix": prefix},
                     )
                 )
                 .mappings()
@@ -57,7 +76,7 @@ class RequestAccessService:
                 continue
             expression = re.sub(r"\\\{[^}]+\\\}", r"[^/]+", re.escape(pattern.rstrip("/")))
             methods = {x.strip().upper() for x in str(row.get("request_method") or "").split(",")}
-            if method.upper() in methods and re.fullmatch(expression, normalized_path(path)):
+            if method in methods and re.fullmatch(expression, path):
                 matched.append(dict(row))
         return (
             max(matched, key=lambda row: len(re.sub(r"\{[^}]+\}", "", row["path"])))
@@ -66,6 +85,55 @@ class RequestAccessService:
         )
 
     async def check(self, body: dict[str, Any], authorization: str) -> dict[str, Any]:
+        if body.get("buildingControlAdmission") is True:
+            return await self._control_admission(body, authorization)
+        return await self._check_route(body, authorization)
+
+    async def _control_admission(self, body: dict[str, Any], authorization: str) -> dict[str, Any]:
+        path, tenant, project = (str(body.get(key) or "") for key in ("path", "tenant", "project"))
+        token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        if (
+            (body.get("service"), body.get("method")) != ("iot-platform", "POST")
+            or not (path == "/devices/properties/set"
+                    or re.fullmatch(r"/device/[1-9][0-9]{0,18}/properties/set", path))
+            or not all(re.fullmatch(r"[1-9][0-9]{0,18}", value) for value in (tenant, project))
+            or body.get("query") or body.get("key") or body.get("actorTenant")
+            or not token or token.startswith(PROJECT_PROOF_PREFIX)
+        ):
+            raise HTTPException(403, "控制准入请求无效")
+        async def load():
+            return await self._check_control_routes(path, tenant, project, authorization)
+
+        if self.control_grants and path == f"/device/{self.fast_control_device}/properties/set":
+            return await self.control_grants.resolve(authorization, (tenant, project, path), load)
+        return await load()
+
+    async def _check_control_routes(self, path, tenant, project, authorization):
+        control = {"service": "iot-platform", "method": "POST", "path": path, "tenant": tenant, "project": project}
+        scope = {"service": "smart-building-app", "method": "GET", "path": PROJECT_SCOPE_PATH,
+                 "query": "projectId=" + project, "tenant": tenant}
+        catalogs = [asyncio.create_task(self.api(row["service"], row["method"], row["path"]))
+                    for row in (control, scope)]
+        checks = []
+        try:
+            identity = await self.auth.authenticate(authorization)
+            if tenant != str(identity.get("tenantId") or identity.get("companyId") or ""):
+                raise HTTPException(409, "跨组织控制使用完整授权流程")
+            checks = [asyncio.create_task(self._check_route(row, authorization, verified_identity=identity,
+                                                            catalog_task=catalog))
+                      for row, catalog in zip((control, scope), catalogs)]
+            control_result, _ = await asyncio.gather(*checks)
+            return control_result
+        finally:
+            for task in checks + catalogs:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*checks, *catalogs, return_exceptions=True)
+
+    async def _check_route(
+        self, body: dict[str, Any], authorization: str, *, verified_identity: dict[str, Any] | None = None,
+        catalog_task: asyncio.Task | None = None,
+    ) -> dict[str, Any]:
         service = str(body.get("service") or "")
         method = str(body.get("method") or "").upper()
         path = normalized_path(str(body.get("path") or ""))
@@ -80,30 +148,59 @@ class RequestAccessService:
         }:
             raise HTTPException(403, "非法接口标识")
         token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-        identity = None
-        if token.startswith(PROJECT_PROOF_PREFIX):
-            identity = await self.consume_project_proof(body, service, method, path, token)
+        actor_tenant = str(body.get("actorTenant") or "")
+        if actor_tenant and (body.get("key") or token.startswith(PROJECT_PROOF_PREFIX)
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", actor_tenant)):
+            raise HTTPException(403, "组织身份无效")
+        actor_context = {"actor_tenant": actor_tenant} if actor_tenant else {}
+        project_proof = token.startswith(PROJECT_PROOF_PREFIX)
+        if project_proof and (body.get("key") or (service, method, path) != ("smart-building-app", "GET", PROJECT_SCOPE_PATH)):
+            raise PermissionError("项目校验凭据仅用于项目归属查询")
         if metadata_path(path):
             if body.get("key"):
                 raise HTTPException(403, "API Key不能访问内部接口文档")
-            identity = await self.auth.authenticate(authorization)
+            identity = await self.auth.authenticate(authorization, **actor_context)
             authorize_api(service, method, path, identity)
             return {"allowed": True, "identity": identity}
         if body.get("key"):
             return await self.signed(body, await self.api(service, method, path))
-        if identity is None:
-            # The live route definition and caller identity are independent.
-            # A decision below still requires both and uses the current API status.
-            catalog = asyncio.create_task(self.api(service, method, path))
-            try:
-                identity = await self.auth.authenticate(authorization)
-                api = await catalog
-            finally:
-                if not catalog.done():
-                    catalog.cancel()
-                await asyncio.gather(catalog, return_exceptions=True)
-        else:
-            api = await self.api(service, method, path)
+        # Check the current route while verifying the credential. Both must pass.
+        started = time.perf_counter()
+        catalog = catalog_task if catalog_task is not None else asyncio.create_task(self.api(service, method, path))
+        try:
+            if verified_identity is not None:
+                identity = verified_identity
+            elif project_proof:
+                identity = await self.consume_project_proof(body, service, method, path, token)
+            else:
+                identity = await self.auth.authenticate(authorization, **actor_context)
+            identity_at = time.perf_counter()
+            api = await catalog
+        finally:
+            if not catalog.done():
+                catalog.cancel()
+            await asyncio.gather(catalog, return_exceptions=True)
+        organization_project_read = False
+        if actor_tenant and service == "smart-building-app":
+            target = str(body.get("tenant") or actor_tenant)
+            if target != actor_tenant:
+                if method != "GET" or path != PROJECT_SCOPE_PATH or not re.fullmatch(r"[1-9][0-9]{0,18}", target):
+                    raise HTTPException(403, "委托身份仅可读取获授权的项目")
+                requested = parse_qs(str(body.get("query") or "")).get("projectId", [])
+                if requested and (len(requested) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", requested[0])):
+                    raise HTTPException(403, "请选择有效项目")
+                delegation = await self.repository.find_tenant_delegation(
+                    int(target), int(actor_tenant), int(identity["userId"]), int(identity["appId"]),
+                    "iot.platform.read", "project",
+                    project_id=int(requested[0]) if requested else None, organization_context=True,
+                )
+                if not delegation:
+                    raise HTTPException(403, "当前委托未授权读取此项目")
+                identity = {**identity, "resourceTenantId": target,
+                            "delegationId": delegation["id"], "dataScope": delegation["dataScope"]}
+                organization_project_read = "iot.platform.read" in permission_codes(identity)
+            elif method == "GET" and path == PROJECT_SCOPE_PATH:
+                organization_project_read = "iot.platform.read" in permission_codes(identity)
         require_api_boundary(service, path, identity)
         self.require_recent_authentication(service, method, path, identity)
         if api is not None:
@@ -111,6 +208,7 @@ class RequestAccessService:
                 raise HTTPException(403, "接口已停用")
             policy_grants_access = (
                 is_platform(identity)
+                or organization_project_read
                 or tenant_administration_api(service, method, path, identity)
                 or tenant_audit_api(service, method, path, identity)
             )
@@ -134,14 +232,41 @@ class RequestAccessService:
                     )
                     if not set(authorities.scalars()) & permission_codes(identity):
                         raise HTTPException(403, "未获准调用此API")
-        else:
+        elif not organization_project_read:
             authorize_api(service, method, path, identity)
+        if actor_tenant and service == "iot-platform":
+            await self.require_scoped_feature(identity, path, str(body.get("tenant") or actor_tenant))
         result = {"allowed": True, "identity": identity}
         if not token.startswith(PROJECT_PROOF_PREFIX) and service == "iot-platform" and method == "POST":
             proof = await self.issue_project_proof(body.get("buildingProject"), identity)
             if proof:
                 result["projectScopeProof"] = proof
+        if request_id := session_request_id.get():
+            logger.info("API authorization request_id=%s service=%s identity_ms=%.2f total_ms=%.2f reused_identity=%s",
+                        request_id, service, (identity_at-started)*1000,
+                        (time.perf_counter()-started)*1000, verified_identity is not None)
         return result
+
+    async def require_scoped_feature(self, identity: dict[str, Any], path: str, target: str) -> None:
+        if path.startswith("/air-conditioning/"):
+            accepted = {"iot.vrf", "vrf_demo"}
+        elif path.startswith(("/streetlight/", "/streetlight-areas/")):
+            accepted = {"iot.streetlight"}
+        else:
+            return
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", target):
+            raise HTTPException(403, "未选择有效模块归属组织")
+        app = int(identity["appId"])
+        if target != str(identity["tenantId"]):
+            rows = await self.repository.list_tenant_features(int(target), app)
+            codes = {row["featureCode"] for row in rows}
+        else:
+            from .access import is_tenant_admin
+            codes = set(await self.repository.effective_user_features(
+                int(identity["userId"]), int(target), app, is_tenant_admin(identity),
+            ))
+        if not accepted & codes:
+            raise HTTPException(403, "当前组织或账号未开通此模块")
 
     async def issue_project_proof(self, scope: Any, identity: dict[str, Any]) -> str | None:
         if not isinstance(scope, dict) or self.redis.client is None:
@@ -190,6 +315,8 @@ class RequestAccessService:
             return
         sensitive = bool(
             ("center" in service and re.search(r"/(user|baseUser|account|baseAccount|role|baseRole|authority|baseAuthority|grant|delegations|baseTenantApp)(/|$)", path))
+            or ("center" in service and method in {"POST", "PUT", "PATCH"}
+                and re.match(r"/organization-memberships/\d+/(invites|members)(/|$)", path))
             or re.search(r"/(batch[^/]*|bulk[^/]*)(/|$)", path, re.I)
             or re.search(r"/air-conditioning/automation/(scenes|policies)/[^/]+/(execute|run)$", path)
         )

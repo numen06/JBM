@@ -386,6 +386,49 @@ async def test_spool_failure_before_execution_denies_mutation():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["journaled", "fallback", "fallback-unavailable"])
+async def test_journal_managed_mutation_waits_only_for_its_durable_path(mode):
+    from jbm_cluster_py.common.operation_audit import current_operation
+
+    app = FastAPI()
+    record = AsyncMock(side_effect=OSError("unavailable") if mode == "fallback-unavailable" else None)
+    auditor = SimpleNamespace(enabled=True, proxies=[], service="iot", record=record, pending_results=[])
+    app.add_middleware(OperationAuditMiddleware, auditor=auditor, journal_start=lambda scope: True)
+    executed = []
+
+    @app.middleware("http")
+    async def authenticate(request, call_next):
+        request.state.identity = {"userId": 1, "userName": "u", "tenantId": 7}
+        return await call_next(request)
+
+    @app.post("/device/1/properties/set")
+    async def mutate():
+        audit = current_operation.get()
+        audit.describe({"deviceId": "1"}, {"password": "must-not-leak"})
+        record.assert_not_awaited()
+        if mode == "journaled":
+            assert audit["submittedChanges"] == {"password": "[已脱敏]"}
+            audit.journaled = True
+        else:
+            await asyncio.to_thread(audit.require_before_mutation)
+            assert record.await_args.args[0]["phase"] == "START"
+        executed.append(True)
+        return {"success": True, "result": {"status": "queued"}}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/device/1/properties/set")
+    assert response.headers["x-audit-operation-id"]
+    if mode == "fallback-unavailable":
+        assert response.status_code == 503 and not executed
+    else:
+        assert response.status_code == 200 and executed
+        if mode == "journaled":
+            record.assert_not_awaited()
+        else:
+            assert [call.args[0]["phase"] for call in record.await_args_list] == ["START", "ACCEPTED"]
+
+
+@pytest.mark.asyncio
 async def test_result_transport_failure_does_not_rewrite_executed_success():
     app = FastAPI()
     auditor = SimpleNamespace(

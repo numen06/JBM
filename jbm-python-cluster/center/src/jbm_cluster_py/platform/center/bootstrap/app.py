@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import asyncio
 from typing import Any
+import os
+import time
+import logging
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
 
 from jbm_cluster_py.common.auth import install_bearer_openapi, request_authorization, request_source_ip, denied_audit_actor
+from jbm_cluster_py.common.shared_session import session_request_id, valid_session_request_id
 from jbm_cluster_py.common.admin_security import AdminAccessPolicy, source_ip, attach_audit_actor, UNSET_AUDIT_TENANT
 from jbm_cluster_py.common.config import AppConfig
 from jbm_cluster_py.common.errors import install_exception_handlers
@@ -49,6 +55,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     )
     auth = CenterAuthClient(dict(app_config.get("jbm.center.security", {}) or {}), client)
     nonce_redis = RedisClient(app_config.redis)
+    shared_session_config = dict(app_config.get("jbm.shared-session", {}) or {})
+    read_url = os.getenv("JBM_SHARED_SESSION_READ_URL") or shared_session_config.get("read-url")
+    session_reader = RedisClient({"enabled": True, "url": read_url}) if read_url else nonce_redis
+    auth.configure_shared_session(session_reader, shared_session_config, repository.engine)
     access = RequestAccessService(repository, nonce_redis, auth)
     auth.access_checker = access.check
     registrar = NacosRegistrar(app_config.service_name, app_config.port, app_config.nacos_discovery)
@@ -60,6 +70,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         app.state.service = service
         await repository.start()
         await nonce_redis.start()
+        if session_reader is not nonce_redis:
+            try:
+                async with asyncio.timeout(2):
+                    await session_reader.start()
+            except (TimeoutError, OSError, RedisError) as exc:
+                await session_reader.stop()
+                logging.getLogger(__name__).warning("Shared session reader unavailable: %s", type(exc).__name__)
         await discovery.start()
         await registrar.start()
         try:
@@ -68,6 +85,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             await registrar.stop()
             await discovery.stop()
             await repository.stop()
+            if session_reader is not nonce_redis:
+                await session_reader.stop()
             await nonce_redis.stop()
             await client.aclose()
 
@@ -124,12 +143,26 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         body = await request.json()
         if not isinstance(body, dict):
             raise HTTPException(400, "非法请求")
+        from ..modules.governance.application.control_grants import control_request_id
+        trace = None
+        request_id = valid_session_request_id(request.headers.get("X-Request-ID", ""))
+        session_trace = session_request_id.set(request_id if os.getenv("JBM_SESSION_TIMING") == "1" else "")
+        if (os.getenv("JBM_CONTROL_TIMING") == "1" and body.get("buildingControlAdmission") is True
+                and request_id):
+            trace = control_request_id.set(request_id)
+            started = time.perf_counter()
         try:
             return {"success": True, "code": 200, "result": await access.check(body, request.headers.get("Authorization", ""))}
         except PermissionError as exc:
             raise HTTPException(401, str(exc)) from None
         except ConnectionError:
             raise HTTPException(503, "认证服务不可用") from None
+        finally:
+            session_request_id.reset(session_trace)
+            if trace is not None:
+                logging.getLogger(__name__).info("Control authorize request_id=%s total_ms=%.2f",
+                    request_id, (time.perf_counter()-started)*1000)
+                control_request_id.reset(trace)
 
     @app.get("/actuator/health")
     async def health() -> dict[str, Any]:

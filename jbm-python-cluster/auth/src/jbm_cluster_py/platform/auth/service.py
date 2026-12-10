@@ -29,6 +29,12 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from jbm_cluster_py.integrations.redis import RedisClient
 from jbm_cluster_py.common.security import validate_password
 from jbm_cluster_py.common.admin_security import AdminAccessPolicy
+from jbm_cluster_py.common.shared_session import (
+    auth_session_key, control_revision, policy_window, session_policy_version,
+    session_request_id, shared_session_mode,
+)
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 from fastapi import HTTPException
 from jbm_cluster_py.platform.auth.jwt import JwtError, JwtSigner
 from jbm_cluster_py.platform.auth.repository import (
@@ -241,6 +247,15 @@ class TokenCache:
             return None
         return dict(value)
 
+    async def get_pair(self, first: str, second: str):
+        self._require_backend()
+        client = self.redis_client.client
+        if client is None:
+            return await self.get_json(first), await self.get_json(second)
+        async with client.pipeline(transaction=False) as pipeline:
+            raw = await pipeline.get(self._key(first)).get(self._key(second)).execute()
+        return tuple(json.loads(value) if value else None for value in raw)
+
     async def pop_json(self, key: str) -> Optional[dict[str, Any]]:
         self._require_backend()
         full_key = self._key(key)
@@ -354,6 +369,7 @@ class AuthService:
     ) -> None:
         self.repository = repository
         self.cache = cache
+        self.shared_session_mode = shared_session_mode(config.get("shared-session") or {})
         self.config = dict(config)
         self.admin_access = AdminAccessPolicy(self.config.get("admin-access"))
         self.discovery = discovery
@@ -794,6 +810,45 @@ class AuthService:
             await self.cache.add_login_error(username, self.lock_minutes)
             raise AuthError("当前账号密码错误", 403)
         await self.cache.clear_login_error(username)
+
+    async def password_proof_key(self, token: str) -> str:
+        identity = await self.userinfo(token)
+        if identity.get("userId") is None:
+            raise AuthError("请使用个人账号登录", 403)
+        key = await self.public_key(str(identity.get("clientId") or ""))
+        if not key:
+            raise AuthError("登录应用未配置密码验证公钥", 503)
+        return key
+
+    @staticmethod
+    def _password_proof_binding(token: str, action: Any, target: Any) -> dict[str, str]:
+        patterns = {
+            "organization.leave": r"[1-9][0-9]{0,18}",
+            "organization.remove": r"[1-9][0-9]{0,18}:[1-9][0-9]{0,18}",
+            "session.kick": r"[0-9a-f]{64}",
+        }
+        if not isinstance(action, str) or action not in patterns or not isinstance(target, str) or not re.fullmatch(patterns[action], target):
+            raise AuthError("密码验证操作或目标无效", 400)
+        return {"session": _hash_token(token), "action": action, "target": target}
+
+    async def issue_password_proof(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        binding = self._password_proof_binding(token, payload.get("action"), payload.get("target"))
+        account, _ = await self.key_login.owner(token)
+        # Share the existing account password-attempt counter across terminals.
+        async with self.cache.lock("password-proof-account:" + _hash_token(str(account["account"]))):
+            await self.verify_key_password(token, account, payload.get("password"))
+        proof = secrets.token_urlsafe(32)
+        await self.cache.set_json("action-password-proof:" + _hash_token(proof), binding, 60)
+        return {"verificationToken": proof, "expiresIn": 60}
+
+    async def consume_password_proof(self, token: str, proof: Any, action: Any, target: Any) -> None:
+        if not isinstance(proof, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", proof):
+            raise AuthError("请先验证当前账号密码", 403)
+        binding = self._password_proof_binding(token, action, target)
+        await self.verify_permissions(token)
+        key = "action-password-proof:" + _hash_token(proof)
+        if await self.cache.get_json(key) != binding or await self.cache.pop_json(key) != binding:
+            raise AuthError("密码验证已过期、已使用或与本次操作不符，请重新输入密码", 403)
 
     async def _auto_register_sms_account(self, client: Mapping[str, Any], mobile: str) -> None:
         registration = dict(client.get("registration") or {})
@@ -1276,17 +1331,167 @@ class AuthService:
                 }
         return {"active": False}
 
-    async def userinfo(self, token: str) -> dict[str, Any]:
+    async def validate_control_session(self, token: str, *, timings=None) -> None:
+        start = time.perf_counter()
         claims = self.signer.verify(token)
+        if claims.get("user_id") is None:
+            raise AuthError("需要用户会话", 401)
+        verified = time.perf_counter()
+
+        revision = await self._shared_control_revision()
+        eligibility = {} if revision is not None else None
+
+        async def read_session():
+            before = time.perf_counter()
+            state, policy = await self._require_token_session(token, claims)
+            if timings is not None:
+                timings["redis"] = (time.perf_counter() - before) * 1000
+            return state, policy
+
+        # The signed client ID is independent of the Redis session. Keep the
+        # SQL reads in one task to reuse the same checked-out connection.
+        session = asyncio.create_task(read_session())
+        try:
+            async with self.repository.identity_reads():
+                before = time.perf_counter()
+                client = await self.repository.find_client(str(claims.get("client_id") or ""))
+                got_client = time.perf_counter()
+                state, policy = await session
+                if not client:
+                    raise AuthError("客户端已失效", 401)
+                before_user = time.perf_counter()
+                if eligibility is None:
+                    await self._require_user_current_access(claims, state)
+                else:
+                    await self._require_user_current_access(claims, state, shared=eligibility)
+                got_user = time.perf_counter()
+        finally:
+            if not session.done():
+                session.cancel()
+            await asyncio.gather(session, return_exceptions=True)
+        if timings is not None:
+            end = time.perf_counter()
+            timings.update(jwt=(verified-start)*1000, client=(got_client-before)*1000,
+                           join=(before_user-got_client)*1000, account=(got_user-before_user)*1000,
+                           release=(end-got_user)*1000, total=(end-start)*1000)
+        if eligibility and eligibility.get("eligible"):
+            await self._publish_shared_control(token, claims, state, policy, revision, eligibility.get("key_deadline"))
+
+
+    def _shared_session_backend_available(self) -> bool:
+        return (
+            self.shared_session_mode != "authority"
+            and getattr(self.repository, "engine", None) is not None
+            and getattr(getattr(self.cache, "redis_client", None), "client", None) is not None
+        )
+
+    async def _shared_control_revision(self):
+        if not self._shared_session_backend_available():
+            return None
+        try:
+            async with asyncio.timeout(0.20):
+                return await control_revision(self.repository.engine)
+        except (TimeoutError, SQLAlchemyError):
+            return None
+
+    async def _publish_shared_control(
+        self, token, claims, state, policy, revision, key_deadline, *, identity=None, grant_deadline=None, actor_tenant="",
+    ):
+        if revision is None or not policy or not state.get("familyId"):
+            return
+        if await self._shared_control_revision() != revision:
+            return
+        now = int(time.time())
+        deadline = min(int(claims["exp"]), self._policy_deadlines(policy)["reauthRequiredAt"])
+        if key_deadline is not None:
+            deadline = min(deadline, int(key_deadline))
+        if deadline <= now:
+            return
+        proof = {
+            "family": state["familyId"], "revision": list(revision), "deadline": deadline,
+            "audience": claims["aud"], "client": claims["client_id"], "user": claims["user_id"],
+            "policy": session_policy_version(policy),
+            "policyStable": session_policy_version(policy, ignore_activity=True),
+            "policyActivityAt": policy["lastActivityAt"],
+        }
+        try:
+            async with asyncio.timeout(0.18):
+                redis = self.cache.redis_client.client
+                redis_epoch = (await redis.info("server")).get("run_id")
+                if not redis_epoch:
+                    return
+                proof["redisEpoch"] = redis_epoch
+                if not actor_tenant:
+                    await self.cache.set_json(auth_session_key(token), proof, deadline - now)
+                if identity is not None:
+                    identity_deadline = deadline if grant_deadline is None else min(deadline, grant_deadline)
+                    if identity_deadline > now:
+                        await self.cache.set_json(auth_session_key(token, identity=True, actor_tenant=actor_tenant), {
+                            **proof, "deadline": identity_deadline, "identity": identity, "actorTenant": actor_tenant,
+                        }, identity_deadline - now)
+        except (TimeoutError, RedisError):
+            logger.warning("Shared session publication unavailable")
+
+    async def userinfo(self, token: str, actor_tenant: str = "") -> dict[str, Any]:
+        started_at = time.perf_counter()
+        claims = self.signer.verify(token)
+        state, policy = await self._require_token_session(token, claims)
+        session_at = time.perf_counter()
+        revision = grant_deadline = None
+        if policy and claims.get("user_id") and self._shared_session_backend_available():
+            started = int(time.time())
+            try:
+                async with asyncio.timeout(0.20):
+                    revision, lifetime = await policy_window(self.repository.engine)
+                    grant_deadline = None if lifetime is None else started + lifetime
+            except (TimeoutError, SQLAlchemyError):
+                pass
+        eligibility = {} if revision is not None else None
+        fence_at = time.perf_counter()
         identity_reads = getattr(self.repository, "identity_reads", nullcontext)
         async with identity_reads():
-            state, policy = await self._require_active_access(token, claims)
+            if eligibility is None:
+                await self._require_current_access(claims, state)
+            else:
+                await self._require_current_access(claims, state, shared=eligibility)
             role_context = await self._current_role_context(claims)
-            permissions = await self._permissions_for_claims(claims, role_context)
-        if policy and policy["isRoot"] != bool(role_context[1]):
-            policy["isRoot"] = bool(role_context[1])
+            home_root = role_context[1]
+            scoped = bool(actor_tenant and actor_tenant != str(claims.get("tenant_id") or ""))
+            membership = {}
+            if scoped:
+                user_id = claims.get("user_id")
+                app_id = int(claims.get("app_id") or 0)
+                if not user_id or not re.fullmatch(r"[1-9][0-9]{0,18}", actor_tenant):
+                    raise AuthError("当前账号没有此组织身份", 403)
+                membership = await self.repository.organization_membership(int(user_id), app_id, int(actor_tenant))
+                if membership is None:
+                    raise AuthError("当前账号没有此组织身份", 403)
+                claims = {**claims, "tenant_id": int(actor_tenant), "department_id": None}
+                role_context = await self._current_role_context(claims, scoped=True)
+            permissions = await self._permissions_for_claims(claims, role_context, scoped=scoped)
+        permissions_at = time.perf_counter()
+        if policy and policy["isRoot"] != bool(home_root):
+            policy["isRoot"] = bool(home_root)
             await self._save_session_policy(state["familyId"], policy)
             await self._check_session_policy(state, policy)
+        identity = self._session_identity_payload(
+            claims, role_context[0], role_context[1], permissions, policy,
+            scoped=scoped, organization_member=membership.get("code") == "enterprise-invite",
+        )
+        if eligibility and eligibility.get("eligible"):
+            await self._publish_shared_control(
+                token, claims, state, policy, revision, eligibility.get("key_deadline"),
+                identity=identity, grant_deadline=grant_deadline, actor_tenant=actor_tenant,
+            )
+        if request_id := session_request_id.get():
+            finished_at = time.perf_counter()
+            logger.info("User session authority request_id=%s session_ms=%.2f fence_ms=%.2f permissions_ms=%.2f publish_ms=%.2f",
+                        request_id, (session_at-started_at)*1000, (fence_at-session_at)*1000,
+                        (permissions_at-fence_at)*1000, (finished_at-permissions_at)*1000)
+        return identity
+
+    def _session_identity_payload(self, claims, roles, root, permissions, policy, *,
+                                  scoped=False, organization_member=False):
         return {
             "sub": claims.get("sub"),
             "userId": claims.get("user_id"),
@@ -1299,12 +1504,14 @@ class AuthService:
             "clientId": claims.get("client_id"),
             "appId": claims.get("app_id"),
             "tenantId": claims.get("tenant_id"),
+            **({"organizationContext": True} if scoped else {}),
+            **({"organizationMembership": "organization"} if organization_member else {}),
             "departmentId": claims.get("department_id"),
             "userType": claims.get("user_type"),
-            "roles": role_context[0],
-            "admin": role_context[1],
+            "roles": roles,
+            "admin": root,
             "permissions": permissions,
-            "scope": claims.get("scope"),
+            "scope": "" if scoped else claims.get("scope"),
             "mustChangePassword": bool(claims.get("must_change_password")),
             "passwordExpired": bool(claims.get("password_expired")),
             "authTime": policy["authenticatedAt"] if policy else claims.get("iat"),
@@ -1363,7 +1570,11 @@ class AuthService:
                 "refreshExpiresAt": refresh, "reauthRequiredAt": min(x for x in (absolute, idle, refresh) if x is not None)}
 
     async def _check_session_policy(self, state: Mapping[str, Any], policy: dict[str, Any] | None = None) -> dict[str, Any]:
-        ended = await self.cache.get_json("refresh_family_revoked:" + str(state["familyId"]))
+        family = str(state["familyId"])
+        if policy is None:
+            ended, policy = await self.cache.get_pair("refresh_family_revoked:" + family, "session_policy:" + family)
+        else:
+            ended = await self.cache.get_json("refresh_family_revoked:" + family)
         if ended:
             reason = ended.get("reason")
             message = {
@@ -1567,20 +1778,21 @@ class AuthService:
             return
         raise AuthError("无权限访问", 403)
 
-    async def _current_role_context(self, claims: Mapping[str, Any]) -> tuple[list[str], bool, list[int]]:
+    async def _current_role_context(self, claims: Mapping[str, Any], *, scoped: bool = False) -> tuple[list[str], bool, list[int]]:
         if claims.get("user_id") is None:
             return [], False, []
         rows = await self.repository.user_roles(
             int(claims["user_id"]), int(claims.get("app_id") or 0), int(claims.get("tenant_id") or 0),
+            **({"scoped": True} if scoped else {}),
         )
         codes = sorted({str(row["role_code"]) for row in rows if row.get("role_code")})
         # Keep the legacy admin rule, but never reuse a historical role-1 grant.
         direct_role_ids = [int(row["role_id"]) for row in rows if row.get("role_id") is not None]
-        root = str(claims.get("username") or "").lower() == "admin" or 1 in direct_role_ids
+        root = not scoped and (str(claims.get("username") or "").lower() == "admin" or 1 in direct_role_ids)
         return codes, root, direct_role_ids
 
     async def _permissions_for_claims(
-        self, claims: Mapping[str, Any], role_context: tuple[list[str], bool, list[int]] | None = None,
+        self, claims: Mapping[str, Any], role_context: tuple[list[str], bool, list[int]] | None = None, *, scoped: bool = False,
     ) -> list[str]:
         raw_user_id = claims.get("user_id")
         if raw_user_id is None:
@@ -1593,35 +1805,65 @@ class AuthService:
             int(claims.get("app_id") or 0),
             int(claims.get("tenant_id") or 0),
             direct_role_ids=direct_role_ids,
+            **({"scoped": True} if scoped else {}),
         )
         return [str(item) for item in rows if item]
 
     async def _require_active_access(
         self, token: str, claims: Mapping[str, Any],
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        state, policy = await self._require_token_session(token, claims)
+        await self._require_current_access(claims, state)
+        return state, policy
+
+    async def _require_token_session(
+        self, token: str, claims: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        # Finish the Redis checks before holding a database connection.
         jti = str(claims.get("jti") or "")
-        if jti and await self.cache.get_json("revoked:" + jti):
-            raise AuthError("token已失效", 401)
+        if claims.get("user_id") is None:
+            if jti and await self.cache.get_json("revoked:" + jti):
+                raise AuthError("token已失效", 401)
+            return {}, None
+        if jti:
+            revoked, state = await self.cache.get_pair("revoked:" + jti, "access:" + _hash_token(token))
+            if revoked:
+                raise AuthError("token已失效", 401)
+        else:
+            state = await self.cache.get_json("access:" + _hash_token(token))
+        if not state or str(state.get("jti") or "") != jti:
+            raise AuthError("登录会话已失效", 401)
+        policy = await self._check_session_policy(state) if state.get("familyId") else None
+        return state, policy
+
+    async def _require_current_access(
+        self, claims: Mapping[str, Any], state: Mapping[str, Any], *, shared: dict | None = None,
+    ) -> None:
         client = await self.repository.find_client(str(claims.get("client_id") or ""))
         if not client:
             raise AuthError("客户端已失效", 401)
-        if claims.get("user_id") is None and not _scope_codes(claims.get("scope")) <= _scope_codes(client.get("allowedScopes") or client.get("scopeModules") or "all"):
-            raise AuthError("客户端scope授权已失效", 403, "invalid_scope")
-        state, policy = {}, None
-        if claims.get("user_id") is not None:
-            state = await self.cache.get_json("access:" + _hash_token(token))
-            if not state or str(state.get("jti") or "") != jti:
-                raise AuthError("登录会话已失效", 401)
-            if state.get("familyId"):
-                policy = await self._check_session_policy(state)
-            user = await self._require_session_identity(int(claims["user_id"]), state)
-            if str(user.get("user_name") or "") != "admin":
-                tenant_id = int(user.get("company_id") or 0)
-                if tenant_id != int(claims.get("tenant_id") or 0) or not await self.repository.tenant_app_enabled(tenant_id, int(claims.get("app_id") or 0)):
-                    raise AuthError("租户应用授权已失效", 403)
-        return state, policy
+        if claims.get("user_id") is None:
+            if not _scope_codes(claims.get("scope")) <= _scope_codes(client.get("allowedScopes") or client.get("scopeModules") or "all"):
+                raise AuthError("客户端scope授权已失效", 403, "invalid_scope")
+            return
+        if shared is None:
+            await self._require_user_current_access(claims, state)
+        else:
+            await self._require_user_current_access(claims, state, shared=shared)
 
-    async def _require_session_identity(self, user_id: int, state: Mapping[str, Any]) -> dict[str, Any]:
+    async def _require_user_current_access(
+        self, claims: Mapping[str, Any], state: Mapping[str, Any], *, shared: dict | None = None,
+    ) -> None:
+        user = (await self._require_session_identity(int(claims["user_id"]), state) if shared is None
+                else await self._require_session_identity(int(claims["user_id"]), state, shared=shared))
+        if str(user.get("user_name") or "") != "admin":
+            tenant_id = int(user.get("company_id") or 0)
+            if tenant_id != int(claims.get("tenant_id") or 0) or not await self.repository.tenant_app_enabled(tenant_id, int(claims.get("app_id") or 0)):
+                raise AuthError("租户应用授权已失效", 403)
+
+    async def _require_session_identity(
+        self, user_id: int, state: Mapping[str, Any], *, shared: dict | None = None,
+    ) -> dict[str, Any]:
         lookup = getattr(self.repository, "find_session_identity", None)
         account_name = str(state.get("account") or "")
         if lookup is not None and account_name:
@@ -1631,6 +1873,9 @@ class AuthService:
             if not user or not user_is_active(user):
                 raise AuthError("用户已被禁用", 403)
             await self._require_session_account(state, account, credential, credential_loaded=bool(credential_id))
+            if shared is not None and not user.get("close_time"):
+                from jbm_cluster_py.platform.auth.key_login import credential_expiration
+                shared.update(eligible=True, user=user, key_deadline=credential_expiration(credential) if credential else None)
             return user
         user = await self.repository.find_user(user_id)
         if not user or not user_is_active(user):
@@ -2247,6 +2492,7 @@ class AuthService:
         )
         username = str(user.get("user_name") or account.get("account") or user_id)
         tenant_id = int(user.get("company_id") or 0)
+        session_window = await self._initial_session_window()
         if username != "admin" and not await self.repository.tenant_app_enabled(tenant_id, app_id):
             raise AuthError("当前租户未开通该应用", 403, "access_denied")
         roles = await self.repository.user_roles(user_id, app_id, tenant_id)
@@ -2354,6 +2600,10 @@ class AuthService:
             raise AuthError("登录会话已失效", 400, "invalid_grant")
         event = "REFRESH" if refreshing else "LOGIN:" + str(refresh_state["loginType"])
         await self.record_session_event(event, refresh_state, login_context, message="凭证自动续期" if refreshing else "登录完成")
+        if session_window is not None:
+            await self._publish_initial_session(
+                access_token, claims, refresh_state, policy, role_codes, root, permissions, session_window,
+            )
         return self._token_response(
             access_token,
             refresh_token,
@@ -2369,6 +2619,43 @@ class AuthService:
                 "session_absolute_expires_at": self._policy_deadlines(policy)["absoluteExpiresAt"],
             },
         )
+
+    async def _initial_session_window(self):
+        if not self._shared_session_backend_available():
+            return None
+        started = int(time.time())
+        try:
+            async with asyncio.timeout(.20):
+                revision, lifetime = await policy_window(self.repository.engine)
+                return revision, None if lifetime is None else started + lifetime
+        except (TimeoutError, SQLAlchemyError):
+            return None
+
+    async def _publish_initial_session(self, token, claims, state, policy, roles, root, permissions, window):
+        revision, deadline = window
+        eligibility = {}
+        try:
+            async with asyncio.timeout(.65):
+                # Roles were resolved after reading the fence. Recheck the
+                # account and client so a login started before a policy edit
+                # cannot mint a snapshot at the new policy revision.
+                async with self.repository.identity_reads():
+                    await self._require_current_access(claims, state, shared=eligibility)
+                user = eligibility.get("user")
+                if not user or any(user.get(field) != claims.get(claim) for field, claim in (
+                    ("user_name", "username"), ("user_type", "user_type"),
+                    ("company_id", "tenant_id"), ("department_id", "department_id"),
+                )) or (not root and str(claims.get("username") or "").lower() == "admin"):
+                    return
+                identity = self._session_identity_payload(
+                    claims, roles, root, [str(item) for item in permissions if item], policy,
+                )
+                await self._publish_shared_control(
+                    token, claims, state, policy, revision, eligibility.get("key_deadline"),
+                    identity=identity, grant_deadline=deadline,
+                )
+        except (TimeoutError, SQLAlchemyError, RedisError, AuthError) as exc:
+            logger.info("Initial shared session publication deferred (%s)", type(exc).__name__)
 
     def _token_response(
         self,

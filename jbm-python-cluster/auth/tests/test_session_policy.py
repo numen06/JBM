@@ -3,6 +3,7 @@ import asyncio
 import time
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import jwt.api_jwt
 import pytest
@@ -17,7 +18,7 @@ from test_auth_compat import PKCE_CHALLENGE, PKCE_VERIFIER
 @pytest.fixture
 def clock(monkeypatch):
     now = [int(time.time())]
-    monkeypatch.setattr(module, 'time', SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(module, 'time', SimpleNamespace(time=lambda: now[0], perf_counter=time.perf_counter))
 
     class Clock(datetime):
         @classmethod
@@ -26,6 +27,29 @@ def clock(monkeypatch):
 
     monkeypatch.setattr(jwt.api_jwt, 'datetime', Clock)
     return now
+
+
+@pytest.mark.asyncio
+async def test_shared_session_and_identity_follow_token_and_scheduled_permission(clock):
+    auth = object.__new__(module.AuthService)
+    revision = ("epoch", 3)
+    auth._shared_control_revision = AsyncMock(return_value=revision)
+    auth._policy_deadlines = lambda _: {"reauthRequiredAt": clock[0] + 7200}
+    auth.cache = SimpleNamespace(
+        redis_client=SimpleNamespace(client=SimpleNamespace(info=AsyncMock(return_value={"run_id": "redis-epoch"}))),
+        set_json=AsyncMock(),
+    )
+    claims = {"exp": clock[0] + 3600, "aud": "web", "client_id": "client", "user_id": 2}
+    state = {"familyId": "test-family"}
+    policy = {"lastActivityAt": clock[0]}
+    identity = {"userId": 2}
+    await auth._publish_shared_control("token", claims, state, policy, revision, None, identity=identity)
+    assert [call.args[2] for call in auth.cache.set_json.await_args_list] == [3600, 3600]
+
+    auth.cache.set_json.reset_mock()
+    await auth._publish_shared_control("token", claims, state, policy, revision, None,
+                                      identity=identity, grant_deadline=clock[0] + 300)
+    assert [call.args[2] for call in auth.cache.set_json.await_args_list] == [3600, 300]
 
 
 @pytest.mark.parametrize('root,limit', [(False, 7200), (True, 3600)])

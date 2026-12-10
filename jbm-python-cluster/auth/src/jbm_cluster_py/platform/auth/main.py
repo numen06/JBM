@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack, asynccontextmanager
 import logging
+import os
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -12,6 +13,7 @@ from jbm_cluster_py.common.admin_security import source_ip, attach_audit_actor
 from jbm_cluster_py.platform.auth.service import AuthError
 from jbm_cluster_py.platform.auth.jwt import JwtError
 from jbm_cluster_py.common.auth import install_api_protection
+from jbm_cluster_py.common.shared_session import session_request_id, valid_session_request_id
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
@@ -39,12 +41,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     init_telemetry(app_config.telemetry)
     repository = AuthRepository(app_config.database)
     auth_config = dict(app_config.get("jbm.auth", {}) or {})
+    shared_session = dict(app_config.get("jbm.shared-session", {}) or {})
+    auth_config["shared-session"] = shared_session
+    shared_prefix = os.getenv("JBM_SHARED_SESSION_PREFIX") or shared_session.get("prefix")
+    if shared_prefix and auth_config.get("cache-prefix") not in (None, "", shared_prefix):
+        raise ValueError("JBM shared session prefix must match the Auth Redis namespace")
     auth_config["admin-access"] = dict(app_config.get("jbm.admin-access", {}) or {})
     _validate_production_auth_config(app_config.profile, auth_config)
     profile = str(app_config.profile).strip().lower()
     cache = TokenCache(
         RedisClient(app_config.redis),
-        str(auth_config.get("cache-prefix") or "jbm:auth"),
+        str(auth_config.get("cache-prefix") or shared_prefix or "jbm:auth"),
         required=profile not in {"dev", "test", "local", "default"}
         or _flag(auth_config.get("require-redis", False)),
     )
@@ -108,15 +115,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         header = request.headers.get("authorization", "")
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
         userinfo_request = request.url.path == "/oauth2/userinfo"
+        proof_consumption = request.url.path == "/oauth2/password-proofs/consume"
         identity = {}
-        if token:
+        session_probe = (request.method, request.url.path) == ("POST", "/oauth2/control-session/validate")
+        if token and not session_probe:
+            trace = session_request_id.set(valid_session_request_id(request.headers.get("X-Request-ID", ""))
+                                           if userinfo_request and os.getenv("JBM_SESSION_TIMING") == "1" else "")
             try:
-                identity = await auth_service.userinfo(token)
-                # Userinfo validates credentials for resource-service RPCs; each
-                # resource enforces the original management-terminal source.
+                actor_tenant = request.headers.get("X-Actor-Tenant-Id", "") if userinfo_request else ""
+                identity = await auth_service.userinfo(token, **({"actor_tenant": actor_tenant} if actor_tenant else {}))
+                # The resource enforces the terminal source on the actual write.
+                # Its internal credential RPC originates from the resource service.
                 if userinfo_request:
                     request.state.oauth2_userinfo_result = identity
-                else:
+                elif not proof_consumption:
                     auth_service.admin_access.require(identity, source_ip(request.client.host if request.client else "", request.headers, auth_service.admin_access.proxies))
             except HTTPException as exc:
                 code = getattr(exc, "status_code", getattr(exc, "code", 401))
@@ -129,6 +141,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 if userinfo_request:
                     request.state.oauth2_userinfo_result = exc
                 identity = {}
+            finally:
+                session_request_id.reset(trace)
         request.state.identity = identity
         response = await call_next(request)
         return attach_audit_actor(response, identity) if identity else response

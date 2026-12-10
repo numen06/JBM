@@ -640,7 +640,8 @@ def test_password_refresh_userinfo_and_client_credentials(tmp_path: Path) -> Non
     database_url = "sqlite+aiosqlite:///%s" % (tmp_path / "auth.db")
     import asyncio
 
-    asyncio.run(seed_database(database_url))
+    public_key, private_key = rsa_pair_base64()
+    asyncio.run(seed_database(database_url, public_key, private_key))
 
     with TestClient(create_app(auth_config(database_url))) as client:
         token_response = client.post(
@@ -769,9 +770,17 @@ def test_password_refresh_userinfo_and_client_credentials(tmp_path: Path) -> Non
         assert denied.json()["success"] is False
         assert denied.json()["code"] == 403
 
+        actor = {"Authorization": "Bearer " + public_refresh["result"]["access_token"]}
+        target = online_body["result"]["contents"][0]["tokenId"]
+        public = serialization.load_der_public_key(base64.b64decode(public_key))
+        password = base64.b64encode(public.encrypt(b"admin123", padding.PKCS1v15())).decode("ascii")
+        proof = client.post("/oauth2/password-proofs", headers=actor, json={
+            "action": "session.kick", "target": target, "password": password,
+        })
+        assert proof.status_code == 200
         allowed = client.delete(
-            "/online/kickout/" + online_body["result"]["contents"][0]["tokenId"],
-            headers={"Authorization": "Bearer " + public_refresh["result"]["access_token"]},
+            "/online/kickout/" + target,
+            headers={**actor, "X-Password-Verification": proof.json()["result"]["verificationToken"]},
         )
         assert allowed.json()["success"] is True
 

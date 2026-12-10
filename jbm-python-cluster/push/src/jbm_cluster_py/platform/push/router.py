@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -11,6 +13,7 @@ from jbm_cluster_py.platform.push.business_events import BusinessEventService
 from jbm_cluster_py.platform.push.service import PushService, parse_user_id
 
 logger = logging.getLogger(__name__)
+SESSION_RECHECK_SECONDS = 15
 
 
 def _ids(body: Optional[Dict[str, Any]]) -> list[Any]:
@@ -32,9 +35,24 @@ def build_push_router(
         subprotocol = _select_stomp_subprotocol(websocket.headers.get("sec-websocket-protocol"))
         await websocket.accept(subprotocol=subprotocol)
         current_user_id: Optional[int] = None
+        authorization = None
+        next_session_check = 0.0
         try:
             while True:
-                frame = await websocket.receive_text()
+                if authorization is not None and auth is not None:
+                    remaining = next_session_check - time.monotonic()
+                    if remaining <= 0:
+                        if parse_user_id(await auth.authenticate(authorization)) != current_user_id:
+                            raise PermissionError("消息订阅账号已变化")
+                        next_session_check = time.monotonic() + SESSION_RECHECK_SECONDS
+                        continue
+                    try:
+                        async with asyncio.timeout(remaining):
+                            frame = await websocket.receive_text()
+                    except TimeoutError:
+                        continue
+                else:
+                    frame = await websocket.receive_text()
                 text = frame.replace("\x00", "").strip()
                 if not text:
                     continue
@@ -42,8 +60,11 @@ def build_push_router(
                 if command in {"CONNECT", "STOMP"}:
                     if auth is None:
                         raise PermissionError("Push WebSocket 未配置认证")
-                    identity = await auth.authenticate(_stomp_headers(text).get("Authorization"))
+                    service.remove_subscriber(websocket)
+                    authorization = _stomp_headers(text).get("Authorization")
+                    identity = await auth.authenticate(authorization)
                     current_user_id = parse_user_id(identity)
+                    next_session_check = time.monotonic() + SESSION_RECHECK_SECONDS
                     await websocket.send_text("CONNECTED\nversion:1.2\nheart-beat:0,0\n\n\x00")
                 elif command == "SUBSCRIBE":
                     service.add_subscriber(websocket, _stomp_headers(text).get("id", "messages"), current_user_id)

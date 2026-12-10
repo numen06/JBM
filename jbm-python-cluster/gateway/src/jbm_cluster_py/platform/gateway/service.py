@@ -105,17 +105,24 @@ class ServiceTokenProvider:
         self.service_name = service_name
         self.http_client = http_client
         self._token: Optional[str] = str(self.config.get("value") or "").strip() or None
-        self._expires_at = int(time.time()) + 3600 if self._token else 0
+        self._expires_at = time.monotonic() + 3600 if self._token else 0
+        self._refresh_at = self._expires_at - 60 if self._token else 0
         self._lock = asyncio.Lock()
 
     async def get_token(self) -> Optional[str]:
-        if self._token and int(time.time()) < self._expires_at - 60:
-            return self._token
-        async with self._lock:
-            if self._token and int(time.time()) < self._expires_at - 60:
-                return self._token
-            self._token, self._expires_at = await self._fetch_token()
-            return self._token
+        if time.monotonic() >= self._refresh_at:
+            async with self._lock:
+                if time.monotonic() >= self._refresh_at:
+                    token, lifetime = await self._fetch_token()
+                    now = time.monotonic()
+                    if token:
+                        self._token = token
+                        self._expires_at = now + lifetime
+                        self._refresh_at = self._expires_at - min(60, lifetime / 5)
+                    else:
+                        # Back off after a failed refresh without extending token expiry.
+                        self._refresh_at = now + 5
+        return self._token if time.monotonic() < self._expires_at else None
 
     async def _fetch_token(self) -> tuple[Optional[str], int]:
         service = str(self.config.get("service") or "jbm-cluster-platform-auth")
@@ -151,12 +158,18 @@ class ServiceTokenProvider:
         except Exception as exc:
             logger.warning("Failed to fetch service token from %s: %s", url, exc)
             return None, 0
-        result = payload.get("result") if isinstance(payload, dict) else None
-        if not isinstance(result, dict):
-            result = payload.get("data") if isinstance(payload, dict) else None
-        token = result.get("access_token") if isinstance(result, dict) else None
-        expires_in = int(result.get("expires_in") or 7200) if isinstance(result, dict) else 0
-        return (str(token).strip() if token else None), int(time.time()) + max(expires_in, 300)
+        if isinstance(payload, dict):
+            for result in (payload, payload.get("result"), payload.get("data")):
+                token = result.get("access_token") if isinstance(result, dict) else None
+                if not isinstance(token, str) or not token.strip():
+                    continue
+                try:
+                    lifetime = int(result.get("expires_in", 7200))
+                except (ValueError, TypeError, OverflowError):
+                    break
+                if lifetime > 0:
+                    return token.strip(), lifetime
+        return None, 0
 
 
 class AccessLogger:
@@ -422,17 +435,24 @@ class GatewayProxy:
             for key, value in request.headers.items()
             if key.lower() not in HOP_BY_HOP_HEADERS | {"x-jbm-audit-actor"}
         }
-        token = await self.service_tokens.get_token()
-        if token:
-            headers["X-Internal-Authorization"] = "Bearer " + token
-        headers["X-Internal-Service"] = self.config.service_name
-        headers["X-Internal-Instance"] = "%s:%s" % (self.config.service_name, self.config.port)
+        await self._set_gateway_headers(headers, request.headers)
         headers["X-Original-Path"] = original_path
         headers["X-Request-ID"] = getattr(request.state,"audit_request_id",None) or getattr(request.state,"request_id",None) or uuid.uuid4().hex
         if request.client:
             # Forward only the source verified at our proxy trust boundary.
             headers["X-Forwarded-For"] = client_ip(request)
         return headers
+
+    async def _set_gateway_headers(self, headers: dict[str, str], inbound: Mapping[str, str]) -> None:
+        for name in ("x-internal-authorization", "x-internal-service", "x-internal-instance"):
+            headers.pop(name, None)
+        # Upstream must still authenticate the caller's own credential.
+        if inbound.get("authorization", "").strip() or inbound.get("x-signature", "").strip():
+            token = await self.service_tokens.get_token()
+            if token:
+                headers["X-Internal-Authorization"] = "Bearer " + token
+        headers["X-Internal-Service"] = self.config.service_name
+        headers["X-Internal-Instance"] = "%s:%s" % (self.config.service_name, self.config.port)
 
     def _response_headers(self, headers: Mapping[str, str]) -> dict[str, str]:
         return {
@@ -514,11 +534,7 @@ class GatewayProxy:
         target = target.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
         headers = websocket_forward_headers(websocket.headers)
         subprotocols = websocket_subprotocols(websocket.headers)
-        token = await self.service_tokens.get_token()
-        if token:
-            headers["X-Internal-Authorization"] = "Bearer " + token
-        headers["X-Internal-Service"] = self.config.service_name
-        headers["X-Internal-Instance"] = "%s:%s" % (self.config.service_name, self.config.port)
+        await self._set_gateway_headers(headers, websocket.headers)
         headers["X-Original-Path"] = request_path
         started = time.perf_counter()
         status = 101

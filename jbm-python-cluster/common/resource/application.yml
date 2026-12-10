@@ -22,6 +22,8 @@ spring:
         shared-dataids: common-{profile}.yml,{app}-{profile}.yml
 
 jbm:
+  shared-session:
+    mode: redis
   cluster:
     token-type: redis
     permit-all:

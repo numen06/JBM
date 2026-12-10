@@ -3,18 +3,29 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+import asyncio
 import hashlib
+import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from jbm_cluster_py.common.api_access import metadata_path, normalized_path
 from jbm_cluster_py.common.admin_security import AdminAccessPolicy, source_ip, attach_audit_actor, UNSET_AUDIT_TENANT
+from jbm_cluster_py.common.shared_session import (
+    SharedControlSession, control_revision, session_request_id, shared_session_mode, valid_session_request_id,
+)
 
+logger = logging.getLogger(__name__)
 request_authorization: ContextVar[str] = ContextVar("jbm_request_authorization", default="")
 request_source_ip: ContextVar[str] = ContextVar("jbm_request_source_ip", default="")
 
@@ -60,6 +71,50 @@ class UserInfoAuthClient:
             or "http://jbm-cluster-platform-center:7777/security/authorize"
         )
         self.access_checker = None
+        self.shared_session_mode = "authority"
+        self.shared_control_session = None
+        self.shared_identity_engine = None
+        self._managed_session = None
+
+    def configure_shared_session(self, redis, config: Mapping[str, Any], engine=None) -> None:
+        self.shared_session_mode = shared_session_mode(config)
+        if self.shared_session_mode != "authority":
+            self.shared_control_session = SharedControlSession(
+                redis, self.client, self.userinfo_url.rsplit("/", 2)[0],
+                prefix=str(os.getenv("JBM_SHARED_SESSION_PREFIX") or config.get("prefix") or "jbm:auth"),
+            )
+            self.shared_identity_engine = engine
+
+    def configure_shared_reader(self, config: Mapping[str, Any] | None = None) -> bool:
+        """Use a least-privilege reader for services that resolve identity directly."""
+        settings = dict(config or {})
+        if shared_session_mode(settings) == "authority":
+            return False
+        redis_file = os.getenv("JBM_SHARED_SESSION_READ_URL_FILE") or settings.get("read-url-file")
+        revision_file = os.getenv("JBM_SHARED_SESSION_REVISION_URL_FILE") or settings.get("revision-url-file")
+        redis_url = Path(redis_file).read_text().strip() if redis_file else (
+            os.getenv("JBM_SHARED_SESSION_READ_URL") or settings.get("read-url")
+        )
+        revision_url = Path(revision_file).read_text().strip() if revision_file else (
+            os.getenv("JBM_SHARED_SESSION_REVISION_URL") or settings.get("revision-url")
+        )
+        if not redis_url or not revision_url:
+            # The normal HTTP resource authorization path already uses Center's shared reader.
+            return False
+        from redis.asyncio import Redis
+        redis = Redis.from_url(redis_url, socket_connect_timeout=.10, socket_timeout=.12, max_connections=32)
+        pool = {} if revision_url.startswith("sqlite") else {"pool_size": 4, "max_overflow": 4, "pool_timeout": .12}
+        engine = create_async_engine(revision_url, pool_pre_ping=True, **pool)
+        self._managed_session = redis, engine
+        self.configure_shared_session(SimpleNamespace(client=redis), settings, engine)
+        return True
+
+    async def close_shared_reader(self) -> None:
+        if self._managed_session is not None:
+            redis, engine = self._managed_session
+            self._managed_session = None
+            await redis.aclose()
+            await engine.dispose()
 
     def is_public(self, path: str) -> bool:
         if self.document_path(path) is not None:
@@ -90,7 +145,7 @@ class UserInfoAuthClient:
                 self.document_paths[normalized_path(path)] = canonical
         self.public_paths = tuple(p for p in self.public_paths if self.document_path(p) is None)
 
-    async def authenticate(self, authorization: str | None) -> dict[str, Any]:
+    async def authenticate(self, authorization: str | None, *, actor_tenant: str = "") -> dict[str, Any]:
         if not self.enabled:
             return {
                 "userId": int(self.config.get("dev-user-id") or 1),
@@ -101,17 +156,66 @@ class UserInfoAuthClient:
         value = str(authorization or "").strip()
         if not value.lower().startswith("bearer "):
             raise PermissionError("未提供访问令牌")
+        candidate = None
+        revoked = False
+        result = "authority"
+        started_at = time.perf_counter()
+        if (
+            self.shared_session_mode != "authority"
+            and self.shared_control_session is not None
+            and self.shared_identity_engine is not None
+        ):
+            try:
+                async with asyncio.timeout(.15):
+                    status, identity, revision = await self.shared_control_session.identity(value, actor_tenant=actor_tenant)
+                    result = status
+                    revoked = status == "revoked"
+                    if status == "active":
+                        if await control_revision(self.shared_identity_engine) == revision:
+                            candidate = identity
+                        else:
+                            result = "policy_changed"
+            except (TimeoutError, SQLAlchemyError):
+                result = "validation_unavailable"
+        shared_ms = (time.perf_counter() - started_at) * 1000
+        trace_id = session_request_id.get()
+        if candidate is not None and self.shared_session_mode == "redis":
+            if trace_id:
+                logger.info("User session request_id=%s source=redis shared_ms=%.2f", trace_id, shared_ms)
+            return candidate
+        if revoked and self.shared_session_mode == "redis":
+            raise PermissionError("登录会话已失效")
         try:
-            response = await self.client.get(
-                self.userinfo_url,
-                headers={"Authorization": value},
-            )
+            authority = await self._authenticate_authority(value, actor_tenant=actor_tenant)
+        except (PermissionError, HTTPException):
+            if candidate is not None:
+                logger.warning("Shared user session shadow disagrees with Auth denial")
+            raise
+        finally:
+            if trace_id:
+                logger.info("User session request_id=%s source=rest shared_result=%s shared_ms=%.2f rest_ms=%.2f",
+                            trace_id, result, shared_ms, (time.perf_counter()-started_at)*1000-shared_ms)
+        if revoked or (candidate is not None and candidate != authority):
+            logger.warning("Shared user session shadow disagrees with Auth")
+        return authority
+
+    async def _authenticate_authority(self, value: str, *, actor_tenant: str) -> dict[str, Any]:
+        try:
+            headers = {"Authorization": value}
+            if actor_tenant:
+                headers["X-Actor-Tenant-Id"] = actor_tenant
+            if request_id := session_request_id.get():
+                headers["X-Request-ID"] = request_id
+            response = await self.client.get(self.userinfo_url, headers=headers)
             body = response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise ConnectionError("认证服务不可用") from exc
         if response.status_code >= 500:
             raise ConnectionError("认证服务不可用")
         identity = body.get("result") or body.get("data")
+        if actor_tenant and (response.status_code == 403 or
+                isinstance(identity, dict) and str(identity.get("tenantId")) != actor_tenant):
+            raise HTTPException(403, "当前账号没有此组织身份")
         if response.status_code >= 400 or not body.get("success") or not isinstance(identity, dict):
             raise PermissionError(str(body.get("message") or "访问令牌无效"))
         return identity
@@ -135,6 +239,9 @@ class UserInfoAuthClient:
             raise HTTPException(403, "租户请求头不一致")
         authorization = headers.get("authorization", "")
         signed = bool(headers.get("X-Signature") or (headers.get("X-App-Id") and not authorization))
+        actor_tenant = headers.get("X-Actor-Tenant-Id", "").strip()
+        if actor_tenant and (signed or not headers.get("authorization", "").lower().startswith("bearer ")):
+            raise HTTPException(403, "组织身份只能用于用户登录")
         if signed and authorization:
             raise HTTPException(401, "不能混用Bearer与API Key凭据")
         if not signed and not authorization:
@@ -147,9 +254,11 @@ class UserInfoAuthClient:
             "method": request.method,
             "path": normalized_path(self.document_path(request.url.path) or request.url.path),
             "query": request.scope.get("query_string", b"").decode("ascii"),
-            "tenant": headers.get("tenantId") or headers.get("X-Tenant-Id") or "",
+            "tenant": headers.get("X-Resource-Tenant-Id") or headers.get("tenantId") or headers.get("X-Tenant-Id") or "",
             "project": headers.get("X-Project-Id") or "",
         }
+        if actor_tenant:
+            body["actorTenant"] = actor_tenant
         if signed:
             if headers.get("X-Signature-Version") != "2":
                 raise HTTPException(401, "API Key请求必须使用带nonce的V2签名")
@@ -167,10 +276,16 @@ class UserInfoAuthClient:
             if self.access_checker:
                 result = await self.access_checker(body, authorization)
             else:
+                outbound_headers = {"Authorization": authorization} if authorization else {}
+                request_id = valid_session_request_id(
+                    request.headers.get("X-Request-ID") or getattr(request.state, "request_id", "") or ""
+                )
+                if request_id:
+                    outbound_headers["X-Request-ID"] = request_id
                 response = await self.client.post(
                     self.access_url,
                     json=body,
-                    headers={"Authorization": authorization} if authorization else {},
+                    headers=outbound_headers,
                 )
                 payload = response.json()
                 if response.status_code in {401, 403}:
@@ -205,6 +320,7 @@ def install_api_protection(
     auth = UserInfoAuthClient(
         dict(config.get("jbm.api-access", {}) or {}), client, default_public_paths=public_paths
     )
+    auth.configure_shared_reader(config.get("jbm.shared-session", {}) or {})
     auth.bind_app(app, profile=config.profile)
     admin_policy = AdminAccessPolicy(config.get("jbm.admin-access", {}) or {})
     from .operation_audit import install_operation_audit
@@ -218,6 +334,7 @@ def install_api_protection(
             try:
                 yield state
             finally:
+                await auth.close_shared_reader()
                 await client.aclose()
 
     app.router.lifespan_context = lifespan

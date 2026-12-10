@@ -499,6 +499,12 @@ class OperationAuditor:
             event
         )
 
+    def record_sync(self, event):
+        if self.enabled:
+            if not re.fullmatch(r"[0-9a-f]{32}", str(event.get("eventId", ""))):
+                raise ValueError("Invalid operation audit event ID")
+            self._write(event)
+
     def complete_sync(
         self,
         context,
@@ -579,9 +585,45 @@ class OperationAuditor:
             self.background_thread.join(timeout=5)
 
 
+class JournalAuditStart(dict):
+    """An operation whose dispatch must carry its START in a durable journal."""
+
+    def __init__(self, row, record):
+        super().__init__(row)
+        self.row = row
+        self.record = record
+        self.loop = asyncio.get_running_loop()
+        self.journaled = False
+        self.recorded = False
+
+    async def persist_start(self):
+        if not self.journaled and not self.recorded:
+            await self.record(self.row)
+            self.recorded = True
+
+    def describe(self, resources, changes):
+        changes = safe_values(changes)
+        if len(json.dumps(changes, ensure_ascii=True)) > LIMIT:
+            changes = {"content": "[内容过长，仅保留操作对象和结果]"}
+        self.row.update(resourceIds=safe_values(resources), submittedChanges=changes)
+        self.update(self.row)
+
+    def require_before_mutation(self):
+        """For handlers that discover a non-journaled write on a worker thread."""
+        if self.journaled or self.recorded:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self.persist_start(), self.loop).result()
+        except Exception as exc:
+            from fastapi import HTTPException
+
+            raise HTTPException(503, "操作记录暂不可用，本次未执行，请稍后重试") from exc
+
+
 class OperationAuditMiddleware:
-    def __init__(self, app, auditor):
+    def __init__(self, app, auditor, journal_start=None):
         self.app, self.auditor = app, auditor
+        self.journal_start = journal_start
 
     async def __call__(self, scope, receive, send):
         state = scope.setdefault("state", {})
@@ -685,8 +727,13 @@ class OperationAuditMiddleware:
 
         # Never execute a mutation whose initial audit fact cannot be persisted.
         start_event = event("START")
+        journal = (
+            JournalAuditStart(start_event, self.auditor.record)
+            if self.journal_start and self.journal_start(scope) else None
+        )
         try:
-            await self.auditor.record(start_event)
+            if journal is None:
+                await self.auditor.record(start_event)
         except Exception:
             logger.exception(
                 "Business audit unavailable; operation not executed; request_id=%s", request_id
@@ -725,6 +772,11 @@ class OperationAuditMiddleware:
                     ],
                 }
             if message["type"] == "http.response.body":
+                if journal is not None and journal.journaled:
+                    # The history consumer archives START and the actual task result.
+                    finished = not message.get("more_body", False)
+                    await send(message)
+                    return
                 response_body.extend(
                     message.get("body", b"")[: max(0, LIMIT + 1 - len(response_body))]
                 )
@@ -738,12 +790,13 @@ class OperationAuditMiddleware:
                         message=reason,
                         resourceIds=safe_values(scope.get("path_params", {})),
                     )
-                    if start_event.get("businessTaskIds"):
+                    audit_context = journal if journal is not None else start_event
+                    if audit_context.get("businessTaskIds"):
                         row["businessRef"]["taskIds"] = list(
-                            dict.fromkeys(start_event["businessTaskIds"])
+                            dict.fromkeys(audit_context["businessTaskIds"])
                         )[:100]
-                    if start_event.get("expectedTasks"):
-                        row["expectedTasks"] = start_event["expectedTasks"]
+                    if audit_context.get("expectedTasks"):
+                        row["expectedTasks"] = audit_context["expectedTasks"]
                     try:
                         body = (
                             json.loads(request_body)
@@ -759,6 +812,8 @@ class OperationAuditMiddleware:
                     )
                     # The actual result is durable before the response completes.
                     try:
+                        if journal is not None:
+                            await journal.persist_start()
                         await self.auditor.record(row)
                     except Exception:
                         # The START fact survives; never turn an executed
@@ -775,14 +830,16 @@ class OperationAuditMiddleware:
                     finished = True
             await send(message)
 
-        marker = current_operation.set(start_event)
+        marker = current_operation.set(journal if journal is not None else start_event)
         try:
             await self.app(scope, capture_receive, capture_send)
         except (Exception, asyncio.CancelledError):
-            if not finished:
+            if not finished and not (journal is not None and journal.journaled):
                 row = event("RESULT", "UNKNOWN")
                 row["message"] = "请求异常中断，需核查实际业务结果，不能视为未执行"
                 try:
+                    if journal is not None:
+                        await asyncio.shield(journal.persist_start())
                     await asyncio.shield(self.auditor.record(row))
                 except Exception:
                     logger.critical(
@@ -795,7 +852,7 @@ class OperationAuditMiddleware:
             current_operation.reset(marker)
 
 
-def install_operation_audit(app, config, *, record_timing=None, isolate_spool_writes=False):
+def install_operation_audit(app, config, *, record_timing=None, isolate_spool_writes=False, journal_start=None):
     if getattr(app.state, "operation_audit", None) is not None:
         return app.state.operation_audit
     auditor = OperationAuditor(config, record_timing=record_timing, isolate_spool_writes=isolate_spool_writes)
@@ -812,7 +869,7 @@ def install_operation_audit(app, config, *, record_timing=None, isolate_spool_wr
             await auditor.stop()
 
     app.router.lifespan_context = lifespan
-    app.add_middleware(OperationAuditMiddleware, auditor=auditor)
+    app.add_middleware(OperationAuditMiddleware, auditor=auditor, journal_start=journal_start)
     return auditor
 
 

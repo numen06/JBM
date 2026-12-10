@@ -434,7 +434,7 @@ class AuthRepository:
         account_match = "a.account = :account AND a.account_type = :account_type AND a.domain = :domain"
         source = "base_account a"
         condition = account_match
-        user_fields = ("user_id", "user_name", "company_id", "status", "close_time")
+        user_fields = ("user_id", "user_name", "user_type", "company_id", "department_id", "status", "close_time")
         fields = ""
         join = ""
         if user_id is not None:
@@ -708,7 +708,7 @@ class AuthRepository:
         return await self.find_account(email, "email", domain) or {}
 
     async def user_roles(
-        self, user_id: int, app_id: int | None = None, tenant_id: int | None = None
+        self, user_id: int, app_id: int | None = None, tenant_id: int | None = None, *, scoped: bool = False,
     ) -> list[dict[str, Any]]:
         app_clause = ""
         tenant_clause = ""
@@ -717,7 +717,10 @@ class AuthRepository:
             app_clause = " AND (r.app_id IS NULL OR r.app_id = :app_id) AND (ru.app_id IS NULL OR ru.app_id = :app_id)"
             params["app_id"] = app_id
         if tenant_id is not None:
-            tenant_clause = " AND (ru.tenant_id IS NULL OR ru.tenant_id = :tenant_id)"
+            tenant_clause = (" AND ru.tenant_id = :tenant_id" if scoped else
+                             " AND (ru.tenant_id IS NULL OR ru.tenant_id = :tenant_id)")
+        if scoped:
+            tenant_clause += " AND r.role_id <> 1 AND r.role_code NOT IN ('super_admin', 'platform_operator')"
         async with self.identity_connection() as conn:
             rows = (
                 await conn.execute(
@@ -736,6 +739,24 @@ class AuthRepository:
                 )
             ).mappings().all()
         return [dict(row) for row in rows]
+
+    async def organization_context(self, user_id: int, app_id: int, tenant_id: int) -> bool:
+        return (await self.organization_membership(user_id, app_id, tenant_id)) is not None
+
+    async def organization_membership(self, user_id: int, app_id: int, tenant_id: int) -> dict | None:
+        async with self.identity_connection() as conn:
+            row = await conn.execute(text("""
+                SELECT membership.code FROM base_user_org membership
+                JOIN base_org org ON org.id=membership.org_id AND org.status=1
+                    AND (org.parent_id IS NULL OR org.parent_id=0)
+                    AND org.org_type IN ('enterprise', 'company')
+                JOIN base_tenant_app app ON app.tenant_id=org.id AND app.app_id=:app AND app.status=1
+                WHERE membership.user_id=:user AND membership.org_id=:tenant
+                  AND (membership.expire_time IS NULL OR membership.expire_time>CURRENT_TIMESTAMP)
+                LIMIT 1
+            """), {"user": user_id, "app": app_id, "tenant": tenant_id})
+            result = row.mappings().first()
+            return dict(result) if result is not None else None
 
     async def tenant_app_enabled(self, tenant_id: int, app_id: int) -> bool:
         async with self.identity_connection() as conn:
@@ -783,6 +804,7 @@ class AuthRepository:
         tenant_id: int | None = None,
         *,
         direct_role_ids: list[int] | None = None,
+        scoped: bool = False,
     ) -> list[str]:
         app_clause = "" if app_id is None else " AND (app_id IS NULL OR app_id = :app_id)"
         params: dict[str, Any] = {"user_id": user_id}
@@ -801,7 +823,8 @@ class AuthRepository:
         if direct_role_ids is None:
             roles = await self.user_roles(user_id, app_id, tenant_id)
             direct_role_ids = [int(row["role_id"]) for row in roles]
-        role_ids = await self.expanded_role_ids(direct_role_ids)
+        # Explicit organization contexts must not inherit legacy global role or user grants.
+        role_ids = direct_role_ids if scoped else await self.expanded_role_ids(direct_role_ids)
         authorities: set[str] = set()
         async with self.identity_connection() as conn:
             if self._authority_relation_app_columns is None:
@@ -850,6 +873,8 @@ class AuthRepository:
                     )
                 ).mappings().all()
                 authorities.update(str(row["authority"]) for row in rows if row.get("authority"))
+            if scoped:
+                return sorted(authorities)
             rows = (
                 await conn.execute(
                     text(
@@ -1409,7 +1434,8 @@ SQLITE_DDL = [
     """
     CREATE TABLE IF NOT EXISTS base_user_org (
       id INTEGER PRIMARY KEY, user_id INTEGER, org_id INTEGER,
-      create_time VARCHAR(64), update_time VARCHAR(64), UNIQUE (user_id, org_id)
+      create_time VARCHAR(64), update_time VARCHAR(64), expire_time VARCHAR(64), code VARCHAR(64),
+      UNIQUE (user_id, org_id)
     )
     """,
     """

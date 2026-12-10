@@ -84,9 +84,13 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "/pin/check",
         ),
     )
+    event_redis = RedisClient(app_config.redis)
+    shared_session = app_config.get("jbm.shared-session", {}) or {}
+    if not auth.configure_shared_reader(shared_session):
+        auth.configure_shared_session(event_redis, shared_session, repository.engine)
     business_event_service = BusinessEventService(
         repository,
-        RedisClient(app_config.redis),
+        event_redis,
         discovery,
         http_client=http_client,
         rabbitmq=rabbitmq,
@@ -131,6 +135,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             if rabbitmq.enabled:
                 await rabbitmq.stop()
             await nacos.stop()
+            await auth.close_shared_reader()
             await auth_http_client.aclose()
 
     openapi = app_config.openapi

@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import html
 import logging
+import os
+import re
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Request
@@ -28,6 +30,28 @@ def build_auth_router(auth_service: AuthService) -> APIRouter:
         except (AuthError, JwtError) as exc:
             code = getattr(exc, "code", 401)
             return JSONResponse(status_code=code, content={**fail(None, str(exc), code), "error": getattr(exc, "oauth_error", None) or "invalid_token", "session_reason": getattr(exc, "session_reason", None)}, headers={"Cache-Control": "no-store"})
+
+    async def password_proof_response(action):
+        try:
+            return JSONResponse(content=ok(await action()), headers={"Cache-Control": "no-store"})
+        except (AuthError, JwtError) as exc:
+            code = getattr(exc, "code", 401)
+            return JSONResponse(status_code=code, content=fail(None, str(exc), code),
+                                headers={"Cache-Control": "no-store"})
+
+    @router.get("/oauth2/password-proofs/key")
+    async def password_proof_key(request: Request):
+        return await password_proof_response(lambda: auth_service.password_proof_key(_bearer_token(request)))
+
+    @router.post("/oauth2/password-proofs")
+    async def issue_password_proof(request: Request, body: dict):
+        return await password_proof_response(lambda: auth_service.issue_password_proof(_bearer_token(request), body))
+
+    @router.post("/oauth2/password-proofs/consume")
+    async def consume_password_proof(request: Request, body: dict):
+        return await password_proof_response(lambda: auth_service.consume_password_proof(
+            _bearer_token(request), body.get("verificationToken"), body.get("action"), body.get("target"),
+        ))
 
     @router.post("/oauth2/token")
     async def token(request: Request) -> JSONResponse:
@@ -271,6 +295,24 @@ def build_auth_router(auth_service: AuthService) -> APIRouter:
     async def oauth_callback() -> JSONResponse:
         return JSONResponse(status_code=503, content=fail(None, "授权码登录通道未配置", 503))
 
+    @router.post("/oauth2/control-session/validate")
+    async def validate_control_session(request: Request) -> JSONResponse:
+        request_id = request.headers.get("X-Request-ID", "")
+        trace = os.getenv("JBM_CONTROL_TIMING") == "1" and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id)
+        try:
+            if trace:
+                timings = {}
+                await auth_service.validate_control_session(_bearer_token(request), timings=timings)
+                logger.info("Control session request_id=%s %s", request_id,
+                            " ".join(f"{key}_ms={value:.2f}" for key,value in timings.items()))
+            else:
+                await auth_service.validate_control_session(_bearer_token(request))
+        except (AuthError, JwtError) as exc:
+            status = getattr(exc, "code", 401)
+            return JSONResponse(content=fail(None, str(exc), status), status_code=status,
+                                headers={"Cache-Control": "no-store"})
+        return JSONResponse(content=ok({"active": True}), headers={"Cache-Control": "no-store"})
+
     @router.get("/oauth2/userinfo")
     async def userinfo_get(request: Request) -> JSONResponse:
         return await _userinfo(request, auth_service)
@@ -510,9 +552,13 @@ def build_auth_router(auth_service: AuthService) -> APIRouter:
         params = await _request_params(request)
         token_id = str(params.get("tokenId") or params.get("token_id") or "")
         try:
-            await _require_session_management(request, auth_service, "monitor:online:forceLogout", "monitor:online:logout")
+            actor_token = await _require_session_management(request, auth_service, "monitor:online:forceLogout", "monitor:online:logout")
             if not token_id:
                 raise AuthError("tokenId不能为空", 400)
+            token_id = token_id.strip().lower()
+            await auth_service.consume_password_proof(
+                actor_token, request.headers.get("X-Password-Verification"), "session.kick", token_id,
+            )
             state = await auth_service.cache.get_json("access:" + token_id) or await auth_service.cache.get_json("session_family:" + token_id) or {}
             if state.get("familyId"):
                 state = await auth_service.cache.get_json("family_session:" + str(state["familyId"])) or state
@@ -602,7 +648,8 @@ async def _userinfo(request: Request, auth_service: AuthService) -> JSONResponse
         if isinstance(result, (AuthError, JwtError)):
             raise result
         if result is None:
-            result = await auth_service.userinfo(token)
+            actor_tenant = request.headers.get("X-Actor-Tenant-Id", "")
+            result = await auth_service.userinfo(token, **({"actor_tenant": actor_tenant} if actor_tenant else {}))
         return JSONResponse(status_code=200, content=ok(result))
     except AuthError as exc:
         logger.warning("Userinfo authentication rejected: code=%s reason=%s", exc.code, str(exc))
@@ -679,6 +726,10 @@ async def _online_revoke(
         actor_token = await _require_session_management(request, auth_service, *permissions)
         if not token_id:
             raise AuthError("tokenId不能为空", 400)
+        token_id = token_id.strip().lower()
+        await auth_service.consume_password_proof(
+            actor_token, request.headers.get("X-Password-Verification"), "session.kick", token_id,
+        )
         state = await auth_service.cache.get_json("access:" + token_id) or await auth_service.cache.get_json("session_family:" + token_id) or {}
         if state.get("familyId"):
             state = await auth_service.cache.get_json("family_session:" + str(state["familyId"])) or state

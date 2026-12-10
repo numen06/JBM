@@ -90,6 +90,36 @@ async def test_iot_project_proof_checks_both_routes_with_one_identity(monkeypatc
         await service.check({**target, "query": "projectId=13"}, "Bearer " + result["projectScopeProof"])
 
 
+@pytest.mark.asyncio
+async def test_control_admission_verifies_both_live_routes_with_one_identity():
+    identity = {"userId": 42, "tenantId": 1, "username": "admin", "admin": True}
+    authenticate = AsyncMock(return_value=identity)
+    access = RequestAccessService(None, None, SimpleNamespace(authenticate=authenticate))
+    access.api = AsyncMock(side_effect=[{"status": 1}, {"status": 1}])
+    body = {"service": "iot-platform", "method": "POST", "path": "/device/12/properties/set",
+            "tenant": "1", "project": "12", "buildingControlAdmission": True}
+    assert await access.check(body, "Bearer user-token") == {"allowed": True, "identity": identity}
+    authenticate.assert_awaited_once_with("Bearer user-token")
+    assert [call.args[0] for call in access.api.await_args_list] == ["iot-platform", "smart-building-app"]
+
+    access.api.side_effect = [{"status": 1}, {"status": 0}]
+    with pytest.raises(HTTPException, match="接口已停用"):
+        await access.check(body, "Bearer user-token")
+    access.api.side_effect = [{"status": 1}]
+    with pytest.raises(HTTPException) as delegated:
+        await access.check({**body, "tenant": "2"}, "Bearer user-token")
+    assert delegated.value.status_code == 409
+    access.api.reset_mock(side_effect=True)
+    access.api.side_effect = [{"status": 1}, {"status": 1}]
+    assert await access.check({**body, "path": "/devices/properties/set"}, "Bearer user-token") == {
+        "allowed": True, "identity": identity,
+    }
+    assert access.api.await_args_list[0].args == ("iot-platform", "POST", "/devices/properties/set")
+    with pytest.raises(HTTPException) as unsupported:
+        await access.check({**body, "path": "/devices/services/set"}, "Bearer user-token")
+    assert unsupported.value.status_code == 403
+
+
 class Nonces:
     def __init__(self):
         self.used = set()
@@ -144,6 +174,22 @@ async def signed_service():
     )
     yield svc, private
     await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_route_filter_preserves_dynamic_roots_and_specific_disabled_routes(signed_service):
+    service, _ = signed_service
+    async with service.repository.engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO base_api VALUES
+              (3,'iot-platform','/{family}/all','GET',1,1),
+              (4,'iot-platform','/group_1/all/','GET, POST',0,1),
+              (5,'iot-platform','/groupX1/all','GET',1,1)
+            """))
+    specific = await service.api("iot-platform", "get", "/group_1/all/")
+    assert (specific["api_id"], specific["status"]) == (4, 0)
+    assert (await service.api("iot-platform", "GET", "/elsewhere/all"))["api_id"] == 3
+    assert await service.api("iot-platform", "DELETE", "/group_1/all") is None
+
 
 
 def proof(private, **changes):
