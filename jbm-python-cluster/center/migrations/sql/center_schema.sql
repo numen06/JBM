@@ -448,6 +448,7 @@ CREATE TABLE IF NOT EXISTS `base_tenant_feature` (
   `valid_from` timestamp NULL DEFAULT NULL,
   `valid_to` timestamp NULL DEFAULT NULL,
   `granted_by` bigint DEFAULT NULL,
+  `grant_source` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `create_time` timestamp NULL DEFAULT NULL,
   `update_time` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`),

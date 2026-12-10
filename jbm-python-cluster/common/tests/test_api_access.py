@@ -62,6 +62,24 @@ def test_read_permission_does_not_grant_write_or_sibling_menu():
             authorize_api("iot-platform", method, path, user)
 
 
+def test_device_operator_can_set_properties_without_device_admin_rights():
+    operator = person("MENU_iot_resources", "iot.platform.read", "iot.platform.operate")
+    authorize_api("iot-platform", "POST", "/device/123/properties/set", operator)
+    authorize_api("iot-platform", "GET", "/device/123/commands/request-1", operator)
+    for method, path in (
+        ("POST", "/device/saveData"),
+        ("PUT", "/device/123/properties/set"),
+        ("POST", "/device/123/properties/set/extra"),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            authorize_api("iot-platform", method, path, operator)
+        assert exc.value.status_code == 403
+    with pytest.raises(HTTPException) as exc:
+        authorize_api("iot-platform", "POST", "/device/123/properties/set",
+                      person("MENU_iot_resources", "iot.platform.read"))
+    assert exc.value.status_code == 403
+
+
 def test_edit_does_not_authorize_delete_or_get_remove_alias():
     user = person("MENU_users", "ACTION_users_edit")
     authorize_api("center", "PUT", "/user/123", user)

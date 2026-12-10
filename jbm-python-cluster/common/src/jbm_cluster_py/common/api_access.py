@@ -52,6 +52,8 @@ def role_codes(identity: Mapping[str, Any]) -> set[str]:
 
 
 def is_super_admin(identity: Mapping[str, Any]) -> bool:
+    if identity.get("organizationContext") is True:
+        return False
     return (
         identity.get("admin") is True
         or "super_admin" in role_codes(identity)
@@ -208,6 +210,8 @@ CENTER_RULES = tuple(
     ),
     ApiRule("/tenant-delegation/received", authenticated=True),
     ApiRule("/delegations/check", authenticated=True),
+    ApiRule("/organization-contexts", authenticated=True),
+    ApiRule("/organization-memberships", authenticated=True),
     ApiRule("/operator-application/current", authenticated=True),
     ApiRule("/user/self", authenticated=True),
     ApiRule("/user/password", authenticated=True),
@@ -503,6 +507,11 @@ def authorize_api(
     if not matches:
         raise HTTPException(403, "接口尚未登记访问权限")
     rule = max(matches, key=lambda r: len(r.prefix))
+    if (service_key(service) == "iot" and method.upper() == "POST"
+            and re.fullmatch(r"/device/[^/]+/properties/set", path)):
+        # A property command requires device operation access. Device metadata
+        # writes continue to use the resource administration rule.
+        rule = iot_rule("/device", ("iot_resources",))
     if rule.internal_only:
         allowed = is_service(identity) or is_platform(identity)
     elif is_platform(identity):

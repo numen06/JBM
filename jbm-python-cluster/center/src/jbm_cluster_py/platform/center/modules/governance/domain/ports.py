@@ -62,7 +62,16 @@ class GovernanceRepository(Protocol):
         app_id: int,
         permission: str,
         resource_type: str | None = None,
+        *,
+        project_id: int | None = None,
+        organization_context: bool = False,
     ) -> dict[str, Any] | None: ...
+
+    async def list_organization_contexts(self, user_id: int, app_id: int) -> list[dict[str, Any]]: ...
+
+    async def eligible_operator(self, tenant_id: int, app_id: int, user_id: int) -> bool: ...
+
+    async def activate_free_feature(self, tenant: int, app: int, actor: int, code: str) -> str: ...
 
     async def list_roles(
         self, page: int, size: int, filters: Mapping[str, Any]

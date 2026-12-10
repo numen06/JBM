@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 from typing import Any, Mapping
 
+from fastapi import HTTPException
 from jbm_cluster_py.common.masterdata import PageForm, java_page
 from jbm_cluster_py.platform.center.modules.governance.application.access import (
     is_platform,
@@ -102,10 +104,15 @@ class GovernanceService:
         is_admin = _is_admin(user, identity)
         app_id = _identity_int(identity, "appId", "app_id")
         active_tenant = tenant_id(identity)
-        user["roles"] = await self.repository.user_roles(user_id, app_id, active_tenant)
-        user["authorities"] = await self.repository.user_authorities(
-            user_id, is_admin, app_id, active_tenant
-        )
+        if identity.get("organizationContext") is True:
+            user["tenantId"] = str(active_tenant)
+            user["roles"] = [{"roleCode": code} for code in identity.get("roles", [])]
+            user["authorities"] = [{"authority": code} for code in identity.get("permissions", [])]
+        else:
+            user["roles"] = await self.repository.user_roles(user_id, app_id, active_tenant)
+            user["authorities"] = await self.repository.user_authorities(
+                user_id, is_admin, app_id, active_tenant
+            )
         user["admin"] = is_super_admin(identity)
         if not is_platform(identity):
             user["authorities"] = [row for row in user["authorities"] if not is_platform_authority(row)]
@@ -215,11 +222,17 @@ class GovernanceService:
         owner_tenant_id: int,
         permission: str,
         resource_type: str | None = None,
+        *,
+        project_id: int | None = None,
+        organization_context: bool = False,
     ) -> dict[str, Any]:
         operator_tenant_id = tenant_id(identity)
         operator_user_id = _identity_int(identity, "userId", "user_id", "sub")
         app_id = _identity_int(identity, "appId", "app_id")
         if app_id is None or operator_user_id is None or not permission:
+            return {"allowed": False}
+        if organization_context and (owner_tenant_id == operator_tenant_id or
+                permission not in {"iot.platform.read", "iot.platform.operate"}):
             return {"allowed": False}
         grant = await self.repository.find_tenant_delegation(
             owner_tenant_id,
@@ -228,6 +241,7 @@ class GovernanceService:
             app_id,
             permission,
             resource_type,
+            **({"project_id": project_id, "organization_context": True} if organization_context else {}),
         )
         if grant is None:
             return {"allowed": False}
@@ -241,6 +255,17 @@ class GovernanceService:
             "fieldPolicy": grant.get("fieldPolicy"),
             "validTo": grant.get("validTo"),
         }
+
+    async def organization_contexts(self, identity: Mapping[str, Any]) -> list[dict[str, Any]]:
+        if not _organization_contexts_enabled():
+            return []
+        app = _identity_int(identity, "appId", "app_id")
+        user = _identity_int(identity, "userId", "user_id", "sub")
+        if app is None or user is None:
+            return []
+        home = str(tenant_id(identity))
+        return [row for row in await self.repository.list_organization_contexts(user, app)
+                if row["actorTenantId"] == home or row["organizationType"] in {"enterprise", "company"}]
 
     async def feature_context(self, identity: Mapping[str, Any]) -> dict[str, Any]:
         app_id = _identity_int(identity, "appId", "app_id")
@@ -257,6 +282,7 @@ class GovernanceService:
             "userId": str(user_id),
             "platform": platform,
             "tenantAdmin": tenant_admin,
+            "organizationContextsEnabled": _organization_contexts_enabled(),
             "catalog": await self.repository.list_app_features(app_id),
             "tenantFeatures": await self.repository.list_tenant_features(active_tenant, app_id),
             "effectiveFeatureCodes": await self.repository.effective_user_features(
@@ -267,7 +293,24 @@ class GovernanceService:
             context["tenants"] = await self.repository.list_feature_tenants(app_id)
         if tenant_admin and not platform:
             context["members"] = await self.repository.list_tenant_members(active_tenant, app_id)
+            context["freeActivationCodes"] = sorted(_free_activation_codes(app_id))
         return context
+
+    async def activate_free_feature(self, identity: Mapping[str, Any], code: str, target: str) -> dict[str, str]:
+        require_tenant_admin(identity)
+        own = tenant_id(identity)
+        app = _identity_int(identity, "appId", "app_id")
+        user = _identity_int(identity, "userId", "user_id", "sub")
+        if app is None or user is None or (target and target != str(own)) or is_platform(identity):
+            raise HTTPException(403, "请使用权益归属组织的管理员身份")
+        if code not in _free_activation_codes(app):
+            raise HTTPException(403, "当前部署未开放该模块自助开通")
+        status = await self.repository.activate_free_feature(own, app, user, code)
+        if status == "unavailable":
+            raise HTTPException(403, "当前组织或模块尚未启用")
+        if status == "managed":
+            raise HTTPException(409, "该权益由平台维护，请联系平台运营人员")
+        return {"featureCode": code, "status": status}
 
     async def create_app_feature(
         self, identity: Mapping[str, Any], feature_code: str, feature_name: str, feature_desc: str | None
@@ -342,6 +385,17 @@ def _identity_int(identity: Mapping[str, Any], *keys: str) -> int | None:
         except ValueError:
             continue
     return None
+
+
+def _organization_contexts_enabled() -> bool:
+    return os.getenv("JBM_ORGANIZATION_CONTEXTS_ENABLED", "").strip().lower() in {"true", "1"}
+
+
+def _free_activation_codes(app: int) -> set[str]:
+    prefix = f"{app}:"
+    configured = os.getenv("JBM_IOT_SELF_SERVICE_FEATURES", "").split(",")
+    supported = {"iot.vrf", "vrf_demo", "iot.streetlight"}
+    return {value.strip().removeprefix(prefix) for value in configured if value.strip().startswith(prefix)} & supported
 
 
 def _is_admin(user: Mapping[str, Any], identity: Mapping[str, Any]) -> bool:

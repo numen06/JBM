@@ -142,8 +142,7 @@ class CompatibilityService:
         scoped_query = dict(query)
         scoped_payload = dict(payload)
         if resource == "tenantDelegation":
-            if method == "POST" and payload.get("operatorAccount") and not scoped_payload.get("resourceTypes"):
-                scoped_payload["resourceTypes"] = ["*"]
+            require_tenant_admin(identity)
             scoped_payload = _delegation_payload(scoped_payload)
             if not is_platform(identity):
                 scoped_query["ownerTenantId"] = tenant_id(identity)
@@ -151,14 +150,17 @@ class CompatibilityService:
                 scoped_payload["appId"] = _app_id(identity)
             if method == "POST":
                 operator_account = str(payload.get("operatorAccount") or "").strip()
-                if operator_account:
-                    operator_user = await self.store.find_user_by_username(operator_account)
-                    if operator_user is None:
-                        raise ValueError("运营方账号不存在")
-                    scoped_payload["operatorTenantId"] = operator_user.get("companyId")
-                    scoped_payload["operatorUserId"] = operator_user.get("userId")
-                scoped_payload.setdefault("status", 1)
-                scoped_payload.setdefault("version", 1)
+                operator_tenant = str(payload.get("operatorTenantId") or "")
+                if not operator_account or not re.fullmatch(r"[1-9][0-9]{0,18}", operator_tenant):
+                    raise ValueError("请选择运营企业和运营人员")
+                operator_user = await self.store.find_user_by_username(operator_account)
+                if operator_user is None:
+                    raise ValueError("运营人员账号不存在")
+                scoped_payload["operatorTenantId"] = int(operator_tenant)
+                scoped_payload["operatorUserId"] = operator_user.get("userId")
+                await self._validate_organization_delegation(scoped_payload, payload, identity)
+                scoped_payload["status"] = 1
+                scoped_payload["version"] = 1
                 scoped_payload["createdBy"] = _user_id(identity)
                 scoped_payload["approvedBy"] = _user_id(identity)
         if not is_platform(identity):
@@ -261,6 +263,7 @@ class CompatibilityService:
         elif resource == "app":
             require_tenant_record(identity, existing, "orgId")
         elif resource == "tenantDelegation":
+            require_tenant_admin(identity)
             require_tenant_record(identity, existing, "ownerTenantId")
         scoped_payload = dict(payload)
         if resource == "user" and method in {"PUT", "PATCH"}:
@@ -287,6 +290,10 @@ class CompatibilityService:
         if method == "GET":
             return ok(existing)
         if method in {"PUT", "PATCH"}:
+            if resource == "tenantDelegation":
+                if set(payload) != {"status"} or payload["status"] != 0:
+                    raise ValueError("请撤销现有委托，再创建新的授权")
+                scoped_payload["revokedBy"] = _user_id(identity)
             if resource == "app":
                 scoped_payload = _oauth_app_payload(scoped_payload, existing)
             saved = await self.store.save(resource, scoped_payload, record_id)
@@ -310,6 +317,41 @@ class CompatibilityService:
         if method == "DELETE":
             return ok(await self.store.delete(resource, record_id))
         raise ValueError("不支持的资源操作")
+
+    async def _validate_organization_delegation(self, values, payload, identity) -> None:
+        owner = int(values.get("ownerTenantId") or tenant_id(identity))
+        operator = int(values["operatorTenantId"])
+        app = _app_id(identity)
+        person = int(values.get("operatorUserId") or 0)
+        owner_org = await self.store.get("org", owner)
+        if owner == operator or (owner_org or {}).get("orgType") not in {"enterprise", "company"}:
+            raise ValueError("只有企业可以发起跨企业代运营")
+        if not await self.governance.repository.eligible_operator(operator, app, person):
+            raise ValueError("运营方企业未获批准，或指定账号不属于该企业")
+        scope = payload.get("dataScope")
+        projects = scope.get("projectIds") if isinstance(scope, Mapping) else None
+        if not isinstance(projects, list) or not projects or len(projects) > 100 or any(
+            not re.fullmatch(r"[1-9][0-9]{0,18}", str(project)) for project in projects
+        ):
+            raise ValueError("请选择有效项目")
+        expiry = str(payload.get("validTo") or "")
+        try:
+            expires = datetime.fromisoformat(expiry)
+            if expires <= datetime.now(expires.tzinfo):
+                raise ValueError()
+        except ValueError:
+            raise ValueError("请选择将来的授权到期时间") from None
+        permissions = payload.get("permissionCodes") or ["iot.platform.read"]
+        if not isinstance(permissions, list) or not all(
+            isinstance(code, str) and code in {"iot.platform.read", "iot.platform.operate"} for code in permissions
+        ):
+            raise ValueError("请选择设备查看或控制权限")
+        values.update(_delegation_payload({
+            "ownerTenantId": owner, "appId": app, "validTo": expiry,
+            "permissionCodes": sorted(set(permissions) | {"iot.platform.read"}),
+            "resourceTypes": ["project", "device", "air-conditioning"],
+            "dataScope": {"projectIds": sorted(set(map(str, projects))), "organizationContext": True},
+        }))
 
     async def _special(
         self,
@@ -443,12 +485,7 @@ class CompatibilityService:
             )
         if path == "/user/{userId}/orgs" and method == "PUT":
             await self._require_editable_user(identity, params["userId"])
-            if not is_platform(identity):
-                require_platform(identity)
-            if not is_platform(identity) and {str(value) for value in _values(body, "orgIds")} - {
-                str(tenant_id(identity))
-            }:
-                require_platform(identity)
+            require_platform(identity)
             await self.store.replace_links(
                 "base_user_org", "user_id", params["userId"], "org_id", _values(body, "orgIds")
             )
@@ -522,6 +559,10 @@ class CompatibilityService:
             if method == "GET":
                 return ok(existing)
             if method == "POST":
+                require_tenant_admin(identity)
+                tenant = await self.store.get("org", filters["tenantId"])
+                if not tenant or tenant.get("orgType") not in {"enterprise", "company"}:
+                    raise ValueError("只有企业管理员可以申请代运营资质")
                 reason = str(body.get("reason") or "").strip()
                 if existing and int(existing.get("status") or 0) in {0, 1}:
                     return ok(existing)

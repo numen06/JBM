@@ -241,6 +241,7 @@ def build_governance_router(service: GovernanceService) -> APIRouter:
         owner_tenant_id: int = Query(..., alias="ownerTenantId"),
         permission: str = Query(...),
         resource_type: str | None = Query(None, alias="resourceType"),
+        project_id: int | None = Query(None, alias="projectId", gt=0),
     ) -> dict[str, Any]:
         return ok(
             await service.check_delegation(
@@ -248,12 +249,23 @@ def build_governance_router(service: GovernanceService) -> APIRouter:
                 owner_tenant_id,
                 permission,
                 resource_type,
+                project_id=project_id,
+                organization_context=bool(request.headers.get("X-Actor-Tenant-Id")),
             )
         )
+
+    @router.get("/organization-contexts")
+    async def organization_contexts(request: Request) -> dict[str, Any]:
+        return ok(await service.organization_contexts(request.state.identity))
 
     @router.get("/tenant-features/context")
     async def tenant_feature_context(request: Request) -> dict[str, Any]:
         return ok(await service.feature_context(request.state.identity))
+
+    @router.post("/tenant-features/activate/{feature_code}")
+    async def activate_tenant_feature(feature_code: str, request: Request) -> dict[str, Any]:
+        target = request.headers.get("X-Resource-Tenant-Id") or request.headers.get("X-Tenant-Id") or request.headers.get("tenantId", "")
+        return ok(await service.activate_free_feature(request.state.identity, feature_code, target))
 
     @router.post("/tenant-features/catalog")
     async def create_tenant_feature_catalog(

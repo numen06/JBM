@@ -28,6 +28,29 @@ async def test_feature_context_names_the_authenticated_tenant() -> None:
 
 
 @pytest.mark.asyncio
+async def test_free_activation_is_for_configured_apps_and_the_owning_admin(monkeypatch):
+    monkeypatch.setenv("JBM_IOT_SELF_SERVICE_FEATURES", "3000:iot.vrf")
+    repository = AsyncMock()
+    repository.activate_free_feature.return_value = "active"
+    service = GovernanceService(repository)
+    identity = {**TENANT, "appId": 3000}
+
+    assert await service.activate_free_feature(identity, "iot.vrf", "2000") == {
+        "featureCode": "iot.vrf", "status": "active",
+    }
+    for attempted_actor, module, tenant in (
+        (identity, "iot.streetlight", "2000"),
+        (identity, "iot.vrf", "2010"),
+        ({**identity, "roles": ["iot_viewer"]}, "iot.vrf", "2000"),
+        ({**identity, "appId": 4000}, "iot.vrf", "2000"),
+    ):
+        with pytest.raises(HTTPException) as error:
+            await service.activate_free_feature(attempted_actor, module, tenant)
+        assert error.value.status_code == 403
+    repository.activate_free_feature.assert_awaited_once_with(2000, 3000, 2002, "iot.vrf")
+
+
+@pytest.mark.asyncio
 async def test_current_user_update_preserves_zero_user_id() -> None:
     store = AsyncMock()
     service = CompatibilityService(store, AsyncMock(), AsyncMock())
@@ -236,6 +259,7 @@ async def test_existing_user_joins_current_tenant_without_duplicate_account() ->
 @pytest.mark.asyncio
 async def test_owner_delegates_to_existing_operator_account() -> None:
     store = AsyncMock()
+    store.get.return_value = {"orgType": "enterprise"}
     store.find_user_by_username.return_value = {
         "userId": 7100,
         "userName": "operator_a",
@@ -247,7 +271,9 @@ async def test_owner_delegates_to_existing_operator_account() -> None:
         "operatorTenantId": 7000,
         "operatorUserId": 7100,
     }
-    service = CompatibilityService(store, AsyncMock(), AsyncMock())
+    governance = AsyncMock()
+    governance.repository.eligible_operator.return_value = True
+    service = CompatibilityService(store, governance, AsyncMock())
 
     await service.handle(
         "POST",
@@ -256,8 +282,10 @@ async def test_owner_delegates_to_existing_operator_account() -> None:
         {},
         {
             "operatorAccount": "operator_a",
+            "operatorTenantId": 7000,
             "permissionCodes": ["iot.platform.read"],
             "dataScope": {"projectIds": [501]},
+            "validTo": "2099-12-31T12:00:00",
         },
         {"userId": 5001, "tenantId": 5000, "appId": 3000, "roles": ["iot_admin"]},
     )
@@ -266,8 +294,8 @@ async def test_owner_delegates_to_existing_operator_account() -> None:
     assert saved["ownerTenantId"] == 5000
     assert saved["operatorTenantId"] == 7000
     assert saved["operatorUserId"] == 7100
-    assert '"*"' in saved["resourceTypes"]
-    assert "501" in saved["dataScope"]
+    assert json.loads(saved["resourceTypes"]) == ["project", "device", "air-conditioning"]
+    assert json.loads(saved["dataScope"]) == {"projectIds": ["501"], "organizationContext": True}
 
 
 @pytest.mark.asyncio
@@ -354,6 +382,7 @@ async def test_received_delegations_use_operator_app_and_active_window() -> None
 async def test_operator_application_uses_authenticated_tenant_and_app() -> None:
     store = AsyncMock()
     store.list.return_value = ([], 0)
+    store.get.return_value = {"orgType": "enterprise"}
     store.save.return_value = {"id": 8000, "tenantId": 5000, "appId": 3000, "status": 0}
     service = CompatibilityService(store, AsyncMock(), AsyncMock())
 

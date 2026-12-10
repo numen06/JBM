@@ -308,6 +308,9 @@ class SqlGovernanceRepository:
         app_id: int,
         permission: str,
         resource_type: str | None = None,
+        *,
+        project_id: int | None = None,
+        organization_context: bool = False,
     ) -> dict[str, Any] | None:
         rows = await self._all(
             """
@@ -328,6 +331,8 @@ class SqlGovernanceRepository:
                 "app_id": app_id,
             },
         )
+        catalogue = organization_context and project_id is None and resource_type == "project"
+        project_grants = []
         for row in rows:
             permissions = _json_values(row.get("permissionCodes"))
             resources = _json_values(row.get("resourceTypes"))
@@ -337,8 +342,76 @@ class SqlGovernanceRepository:
                 continue
             for key in ("dataScope", "fieldPolicy"):
                 row[key] = _json_value(row.get(key))
+            scope = row.get("dataScope")
+            scope = scope if isinstance(scope, dict) else {}
+            if scope.get("organizationContext") is True and not organization_context:
+                continue
+            if organization_context and (
+                str(row.get("operatorUserId") or "") != str(operator_user_id)
+                or not row.get("validTo")
+                or not isinstance(scope.get("projectIds"), list) or not scope["projectIds"]
+                or project_id is not None and str(project_id) not in set(map(str, scope["projectIds"]))
+                or not await self.eligible_operator(operator_tenant_id, app_id, operator_user_id)
+            ):
+                continue
+            if catalogue:
+                project_grants.append(row)
+                continue
             return row
+        if project_grants:
+            project_ids = sorted({
+                str(project) for row in project_grants for project in row["dataScope"]["projectIds"]
+            })
+            return {**project_grants[0], "dataScope": {"projectIds": project_ids}}
         return None
+
+    async def eligible_operator(self, tenant_id: int, app_id: int, user_id: int) -> bool:
+        return bool(await self._one("""
+            SELECT 1 AS allowed FROM base_operator_application approval
+            JOIN base_org org ON org.id=approval.tenant_id AND org.status=1
+                AND org.org_type IN ('enterprise', 'company')
+            JOIN base_tenant_app app ON app.tenant_id=org.id AND app.app_id=:app_id AND app.status=1
+            JOIN base_user_org member ON member.org_id=org.id AND member.user_id=:user_id
+                AND (member.expire_time IS NULL OR member.expire_time>CURRENT_TIMESTAMP)
+            WHERE approval.tenant_id=:tenant_id AND approval.app_id=:app_id AND approval.status=1
+        """, {"tenant_id": tenant_id, "app_id": app_id, "user_id": user_id}))
+
+    async def list_organization_contexts(self, user_id: int, app_id: int) -> list[dict[str, Any]]:
+        params = {"user_id": user_id, "app_id": app_id}
+        members = await self._all("""
+            SELECT org.id AS actor_tenant_id, org.id AS resource_tenant_id,
+                   org.org_name AS tenant_name, org.org_type AS organization_type
+            FROM base_user_org member
+            JOIN base_org org ON org.id=member.org_id AND org.status=1
+                AND (org.parent_id IS NULL OR org.parent_id=0)
+            JOIN base_tenant_app app ON app.tenant_id=org.id AND app.app_id=:app_id AND app.status=1
+            WHERE member.user_id=:user_id
+              AND (member.expire_time IS NULL OR member.expire_time>CURRENT_TIMESTAMP)
+        """, params)
+        delegated = await self._all("""
+            SELECT DISTINCT d.operator_tenant_id AS actor_tenant_id, operator.org_name AS actor_tenant_name,
+                   d.owner_tenant_id AS resource_tenant_id, owner.org_name AS tenant_name,
+                   owner.org_type AS organization_type
+            FROM base_tenant_delegation d
+            JOIN base_org owner ON owner.id=d.owner_tenant_id AND owner.status=1
+                AND owner.org_type IN ('enterprise', 'company')
+            JOIN base_org operator ON operator.id=d.operator_tenant_id AND operator.status=1
+            WHERE d.operator_user_id=:user_id AND d.app_id=:app_id AND d.status=1
+              AND (d.valid_from IS NULL OR d.valid_from<=CURRENT_TIMESTAMP)
+              AND d.valid_to>CURRENT_TIMESTAMP
+        """, params)
+        available = {str(row["actorTenantId"]) for row in members}
+        eligible = {}
+        for row in delegated:
+            actor = str(row["actorTenantId"])
+            if actor not in available:
+                continue
+            if actor not in eligible:
+                eligible[actor] = await self.eligible_operator(int(actor), app_id, user_id)
+            if eligible[actor]:
+                members.append(row)
+        return [{**row, "actorTenantId": str(row["actorTenantId"]),
+                 "resourceTenantId": str(row["resourceTenantId"])} for row in members]
 
     async def list_routes(self, page: int, size: int, filters: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int]:
         where, params = _filters(
@@ -475,7 +548,7 @@ class SqlGovernanceRepository:
                FROM base_tenant_feature tf
                JOIN base_app_feature af
                  ON af.app_id=tf.app_id AND af.feature_code=tf.feature_code
-               WHERE tf.tenant_id=:tenant_id AND tf.app_id=:app_id AND tf.status=1
+               WHERE tf.tenant_id=:tenant_id AND tf.app_id=:app_id AND tf.status=1 AND af.status=1
                  AND (tf.valid_from IS NULL OR tf.valid_from <= CURRENT_TIMESTAMP)
                  AND (tf.valid_to IS NULL OR tf.valid_to > CURRENT_TIMESTAMP)
                ORDER BY af.sort_order, tf.id""",
@@ -494,6 +567,7 @@ class SqlGovernanceRepository:
                JOIN base_tenant_feature tf
                  ON tf.tenant_id=ug.tenant_id AND tf.app_id=ug.app_id
                 AND tf.feature_code=ug.feature_code
+               JOIN base_app_feature af ON af.app_id=tf.app_id AND af.feature_code=tf.feature_code AND af.status=1
                WHERE ug.user_id=:user_id AND ug.tenant_id=:tenant_id AND ug.app_id=:app_id
                  AND ug.status=1 AND tf.status=1
                  AND (tf.valid_from IS NULL OR tf.valid_from <= CURRENT_TIMESTAMP)
@@ -502,6 +576,33 @@ class SqlGovernanceRepository:
             {"user_id": user_id, "tenant_id": tenant_id, "app_id": app_id},
         )
         return [str(row["featureCode"]) for row in rows]
+
+    async def activate_free_feature(self, tenant: int, app: int, actor: int, code: str) -> str:
+        params = {"tenant": tenant, "app": app, "actor": actor, "code": code}
+        async with self.engine.begin() as conn:
+            available = await conn.execute(text("""
+                SELECT ta.id FROM base_tenant_app ta
+                JOIN base_app_feature feature ON feature.app_id=ta.app_id
+                    AND feature.feature_code=:code AND feature.status=1
+                WHERE ta.tenant_id=:tenant AND ta.app_id=:app AND ta.status=1 FOR UPDATE
+            """), params)
+            if available.first() is None:
+                return "unavailable"
+            existing = await conn.execute(text("""
+                SELECT status=1 AND (valid_from IS NULL OR valid_from<=CURRENT_TIMESTAMP)
+                    AND (valid_to IS NULL OR valid_to>CURRENT_TIMESTAMP) AS active
+                FROM base_tenant_feature WHERE tenant_id=:tenant AND app_id=:app AND feature_code=:code
+            """), params)
+            row = existing.first()
+            if row is not None:
+                return "active" if row[0] else "managed"
+            await conn.execute(text("""
+                INSERT INTO base_tenant_feature
+                    (id, tenant_id, app_id, feature_code, status, valid_from, granted_by, grant_source, create_time, update_time)
+                VALUES (:id, :tenant, :app, :code, 1, CURRENT_TIMESTAMP, :actor, 'self_service_free',
+                        CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """), {**params, "id": _new_id()})
+            return "active"
 
     async def list_feature_tenants(self, app_id: int) -> list[dict[str, Any]]:
         tenants = await self._all(

@@ -24,6 +24,7 @@ from jbm_cluster_py.integrations.nacos import NacosDiscoveryClient
 from jbm_cluster_py.integrations.telemetry import init_telemetry
 from jbm_cluster_py.integrations.redis import RedisClient
 from jbm_cluster_py.platform.center.modules.governance.application.request_access import RequestAccessService
+from jbm_cluster_py.platform.center.modules.governance.application.organization_membership import build_organization_membership_router
 from jbm_cluster_py.platform.center.modules.governance.api.router import build_governance_router
 from jbm_cluster_py.platform.center.modules.governance.api.compatibility_router import build_compatibility_router
 from jbm_cluster_py.platform.center.modules.governance.application.compatibility_service import CompatibilityService
@@ -173,6 +174,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         }
 
     app.include_router(build_governance_router(service))
+    app.include_router(build_organization_membership_router(repository.engine, auth))
     app.include_router(build_feedback_router(repository.engine, app_config.get("jbm.feedback", {}) or {}))
     app.include_router(build_compatibility_router(compatibility))
     install_bearer_openapi(app, auth.public_paths)

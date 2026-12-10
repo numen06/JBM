@@ -108,6 +108,8 @@ async def test_center_core_compatibility(tmp_path) -> None:
             assert isinstance(reset_secret.json()["result"], str)
             assert (await client.get("/role/all")).json()["result"][0]["roleCode"] == "super_admin"
             assert (await client.get("/user/1/roles")).json()["result"][0]["roleCode"] == "super_admin"
+            assert (await client.put("/user/1/orgs", json={"orgIds": []})).status_code == 403
+            assert (await client.put("/user/1/orgs", json={"orgIds": [1]})).status_code == 200
             assert (await client.get("/user/1/orgs")).json()["result"][0]["orgId"] == 1
             assert (await client.get("/user/1/accounts")).json()["result"][0].get("password") is None
             assert (await client.get("/baseDic/getDicMap")).json()["result"]["sys_status"][0]["code"] == "1"

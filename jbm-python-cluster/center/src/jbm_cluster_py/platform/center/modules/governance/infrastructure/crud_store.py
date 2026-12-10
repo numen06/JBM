@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 from typing import Any, Mapping
 
+from fastapi import HTTPException
 from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -323,7 +324,19 @@ class CrudStore:
                 column["name"]
                 for column in await conn.run_sync(lambda sync: inspect(sync).get_columns(table))
             }
-            await conn.execute(text(f"DELETE FROM {table} WHERE {owner_column} = :owner"), {"owner": owner_id})
+            owner = {"owner": owner_id}
+            if table == "base_user_org":
+                # Membership removal must use the password-verified organization operation.
+                current = (await conn.execute(text(
+                    f"SELECT {target_column} FROM {table} WHERE {owner_column} = :owner"
+                ), owner)).scalars()
+                existing = {str(value) for value in current}
+                requested = dict.fromkeys(str(value) for value in target_ids)
+                if existing.difference(requested):
+                    raise HTTPException(403, "请在组织成员页验证密码后移出成员")
+                target_ids = [value for value in requested if value not in existing]
+            else:
+                await conn.execute(text(f"DELETE FROM {table} WHERE {owner_column} = :owner"), owner)
             for target_id in dict.fromkeys(target_ids):
                 values: dict[str, Any] = {owner_column: owner_id, target_column: target_id}
                 if "id" in columns:
