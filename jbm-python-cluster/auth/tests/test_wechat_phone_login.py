@@ -30,6 +30,15 @@ def phone_login(tmp_path):
 
     def upstream(request):
         assert request.url.host == "api.weixin.qq.com"
+        if request.url.path == "/sns/jscode2session":
+            counts["identity"] = counts.get("identity", 0) + 1
+            assert request.url.params["secret"] == "server-only-fixture-secret"
+            code = request.url.params["js_code"]
+            assert code in {"identity-first", "identity-return", "identity-other", "identity-replayed"}
+            if code == "identity-replayed":
+                return httpx.Response(200, json={"errcode": 40163})
+            subject = "other-person" if code == "identity-other" else "verified-person"
+            return httpx.Response(200, json={"openid": subject, "session_key": "unused-fixture-session-key"})
         data = json.loads(request.content)
         if request.url.path == "/cgi-bin/stable_token":
             counts["token"] += 1
@@ -38,7 +47,9 @@ def phone_login(tmp_path):
         assert request.url.path == "/wxa/business/getuserphonenumber"
         counts["phone"] += 1
         assert request.url.params["access_token"] == "server-fixture-token"
-        assert data == {"code": "one-use-phone-code"}
+        assert data["code"] == "one-use-phone-code"
+        if "openid" in data and data["openid"] != "verified-person":
+            return httpx.Response(200, json={"errcode": 40029})
         return httpx.Response(200, json=response)
 
     with TestClient(create_app(config)) as browser:
@@ -62,7 +73,7 @@ def submit(browser, **overrides):
 def test_wechat_phone_enters_normal_pkce_session_without_exposing_secrets(phone_login):
     browser, service, _, counts = phone_login
     options = browser.get("/oauth2/miniapp/options", params={"client_id": "JBM", "app_id": APP_ID})
-    assert options.json()["result"] == {"enabled": True, "message": ""}
+    assert options.json()["result"] == {"enabled": True, "identityLogin": True, "message": ""}
     login = submit(browser)
     assert login.status_code == 200, login.text
     params = parse_qs(urlparse(login.json()["result"]).query)
@@ -81,6 +92,78 @@ def test_wechat_phone_enters_normal_pkce_session_without_exposing_secrets(phone_
     assert "server-fixture-token" not in login.text + exchange.text + options.text
     assert submit(browser).status_code == 200
     assert counts == {"token": 1, "phone": 2}
+
+
+def test_verified_subject_persists_and_uses_no_phone_grant_on_next_login(phone_login):
+    browser, service, _, counts = phone_login
+
+    unbound = submit(browser, wx_login_code="identity-first", wx_phone_code="")
+    assert unbound.status_code == 409
+    assert unbound.json()["error"] == "miniapp_phone_required"
+    assert counts.get("phone", 0) == 0
+
+    first = submit(browser, wx_login_code="identity-first")
+    assert first.status_code == 200, first.text
+    repeat = submit(browser, wx_login_code="identity-return", wx_phone_code="")
+    assert repeat.status_code == 200, repeat.text
+    code = parse_qs(urlparse(repeat.json()["result"]).query)["code"][0]
+    exchange = browser.post("/oauth2/token", data={
+        "grant_type": "authorization_code", "client_id": "JBM", "code": code,
+        "redirect_uri": "http://admin.test/login/callback", "code_verifier": PKCE_VERIFIER,
+    })
+    assert exchange.status_code == 200, exchange.text
+    token = exchange.json()["access_token"]
+    user = browser.get("/oauth2/userinfo", headers={"Authorization": "Bearer " + token}).json()["result"]
+    assert user["userId"] == 2057849052900044802
+    assert counts == {"identity": 3, "token": 1, "phone": 1}
+    assert "verified-person" not in first.text + repeat.text + exchange.text
+
+    async def disable_mobile():
+        async with service.repository.engine.begin() as conn:
+            await conn.execute(text("UPDATE base_account SET status=0 WHERE account_type='mobile'"))
+    asyncio.run(disable_mobile())
+    assert submit(browser, wx_login_code="identity-return", wx_phone_code="").status_code == 403
+
+
+def test_distinct_or_replayed_subject_cannot_open_a_bound_account(phone_login):
+    browser, _, _, counts = phone_login
+    assert submit(browser, wx_login_code="identity-first").status_code == 200
+    assert submit(browser, wx_login_code="identity-other", wx_phone_code="").status_code == 409
+    assert submit(browser, wx_login_code="identity-other").status_code == 401
+    assert submit(browser, wx_login_code="identity-replayed", wx_phone_code="").status_code == 401
+    assert counts["phone"] == 2
+
+
+@pytest.mark.asyncio
+async def test_verified_new_wechat_phone_uses_same_signup_as_sms(phone_login):
+    _, service, response, _ = phone_login
+    mobile = "13900000001"
+    response["phone_info"]["purePhoneNumber"] = mobile
+    client = await service.repository.find_client("JBM")
+    app_id = int(client["appId"])
+    async with service.repository.engine.begin() as conn:
+        await conn.execute(text(
+            "INSERT INTO base_role (role_id, app_id, role_code, role_name, status)"
+            " VALUES (91, :app, 'test_signup_owner', 'Owner', 1)"
+        ), {"app": app_id})
+    client["registration"] = {"enabled": True, "mode": "tenant", "defaultRoleCode": "test_signup_owner"}
+    form = {"loginType": "MINIAPP", "wx_app_id": APP_ID, "wx_phone_code": "one-use-phone-code",
+            "wx_login_code": "identity-first"}
+    _, new_user, _ = await service._authenticate_user_for_client(client, form)
+    _, returning_user, _ = await service._authenticate_user_for_client(client, {
+        "loginType": "MINIAPP", "wx_app_id": APP_ID, "wx_login_code": "identity-return",
+    })
+
+    async def verified_sms(*_):
+        return True
+
+    service.verify_phone_code = verified_sms
+    _, sms_user, _ = await service._authenticate_user_for_client(client, {
+        "loginType": "SMS", "username": mobile, "password": "123456",
+    })
+    users = await service.repository.find_users_by_mobile(mobile)
+    assert len(users) == 1
+    assert users[0]["user_id"] == new_user["user_id"] == returning_user["user_id"] == sms_user["user_id"]
 
 
 @pytest.mark.parametrize("kind,status", [("unknown", 403), ("duplicate", 409), ("disabled", 403),

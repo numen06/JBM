@@ -544,6 +544,23 @@ class AuthRepository:
             ).mappings().all()
         return [dict(row) for row in rows]
 
+    async def bind_miniapp_account(self, user_id: int, subject: str, domain: str) -> dict[str, Any]:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            async with self.engine.begin() as conn:
+                await _insert_available(conn, "base_account", {
+                    "account_id": _new_id(), "user_id": user_id, "account": subject,
+                    "account_type": "miniapp_wechat", "status": 1, "domain": domain,
+                    "must_change_password": 0, "create_time": now, "update_time": now,
+                })
+        except IntegrityError:
+            # Concurrent requests may have already bound this subject. Never transfer it.
+            pass
+        account = await self.find_account(subject, "miniapp_wechat", domain)
+        if not account or int(account["user_id"]) != user_id:
+            raise ValueError("该小程序身份已绑定其他账号，请使用短信或账号密码登录")
+        return account
+
     async def bind_mobile_account(
         self, user_id: int, mobile: str, domain: str, password_hash: str | None = None,
         *, initial_only: bool = False,

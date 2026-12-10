@@ -148,7 +148,12 @@ def build_auth_router(auth_service: AuthService) -> APIRouter:
         except AuthError as exc:
             if not getattr(exc, "login_audited", False):
                 await auth_service.record_session_event("LOGIN_FAILED", {}, form, status=0, message=str(exc))
-            return JSONResponse(status_code=exc.code, content={**fail(None, str(exc), exc.code), **({"captcha_required": True} if exc.captcha_required else {})})
+            body = fail(None, str(exc), exc.code)
+            if exc.captcha_required:
+                body["captcha_required"] = True
+            if exc.oauth_error == "miniapp_phone_required":
+                body["error"] = exc.oauth_error
+            return JSONResponse(status_code=exc.code, content=body)
 
     @router.get("/oauth2/apps")
     async def oauth_apps() -> JSONResponse:

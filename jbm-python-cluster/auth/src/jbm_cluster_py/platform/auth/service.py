@@ -720,7 +720,7 @@ class AuthService:
         username = str(form.get("username") or "").strip()
         password = str(form.get("password") or "")
         login_type = str(form.get("loginType") or form.get("login_type") or "PASSWORD").upper()
-        if login_type == "MINIAPP" and ("wx_phone_code" in form or "wx_app_id" in form):
+        if login_type == "MINIAPP" and ("wx_phone_code" in form or "wx_login_code" in form or "wx_app_id" in form):
             return await self._authenticate_wechat_phone(client, form)
         if login_type in {"PASSKEY", "SSH_KEY", "FILE_KEY"}:
             return await self.key_login.authenticate(client, form)
@@ -755,7 +755,7 @@ class AuthService:
                 if len(users) > 1:
                     raise AuthError("手机号资料存在冲突，请联系管理员处理", 409)
                 if not users:
-                    await self._auto_register_sms_account(client, username)
+                    await self._auto_register_verified_mobile_account(client, username)
                 else:
                     try:
                         await self.repository.bind_mobile_account(
@@ -766,6 +766,8 @@ class AuthService:
                 account = await self.repository.find_account(username, "mobile", self.account_domain)
             if not account:
                 raise AuthError("手机号登录初始化失败", 503)
+            if int(account.get("status") or 0) != 1:
+                raise AuthError("手机号登录已被禁用，请联系管理员", 403)
             user = await self.repository.find_user(int(account["user_id"]))
             if not user or not user_is_active(user):
                 raise AuthError("用户已被禁用", 403)
@@ -851,10 +853,10 @@ class AuthService:
         if await self.cache.get_json(key) != binding or await self.cache.pop_json(key) != binding:
             raise AuthError("密码验证已过期、已使用或与本次操作不符，请重新输入密码", 403)
 
-    async def _auto_register_sms_account(self, client: Mapping[str, Any], mobile: str) -> None:
+    async def _auto_register_verified_mobile_account(self, client: Mapping[str, Any], mobile: str) -> None:
         registration = dict(client.get("registration") or {})
         if not registration.get("enabled") or registration.get("mode") != "tenant":
-            raise AuthError("该应用未开放短信自动注册", 403)
+            raise AuthError("该应用未开放手机号自动注册", 403)
         app_id = int(client.get("appId") or 0)
         default_role_code = str(registration.get("defaultRoleCode") or "").strip()
         if not app_id or not default_role_code:
@@ -881,7 +883,8 @@ class AuthService:
 
     def wechat_phone_options(self, client_id: str, app_id: str) -> dict[str, Any]:
         enabled = self._wechat_phone_settings(client_id, app_id) is not None
-        return {"enabled": bool(enabled), "message": "" if enabled else "微信手机号登录暂未开通，请使用账号密码登录"}
+        return {"enabled": bool(enabled), "identityLogin": bool(enabled),
+                "message": "" if enabled else "手机号快捷登录暂未开通，可使用短信验证码"}
 
     def _wechat_phone_settings(self, client_id: str, app_id: str) -> dict[str, Any] | None:
         provider = dict(self.login_providers.get("miniapp") or {})
@@ -918,8 +921,53 @@ class AuthService:
         except OSError:
             return ""
 
+    async def _verify_miniapp_identity(self, client: Mapping[str, Any], form: Mapping[str, Any]) -> str:
+        app_id = str(form.get("wx_app_id") or "")
+        settings = self._wechat_phone_settings(str(client.get("clientId") or ""), app_id)
+        if settings is None:
+            raise AuthError("手机号快捷登录暂未开通，可使用短信验证码", 503)
+        code = str(form.get("wx_login_code") or "").strip()
+        if not code or len(code) > 1024:
+            raise AuthError("小程序登录凭证无效，请重试", 400)
+        http = self.http_client or httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0), trust_env=False)
+        try:
+            response = await http.get("https://api.weixin.qq.com/sns/jscode2session", params={
+                "appid": app_id, "secret": self._wechat_phone_secret(settings),
+                "js_code": code, "grant_type": "authorization_code",
+            })
+            body = self._wechat_result(response)
+        except (httpx.HTTPError, ValueError) as exc:
+            if isinstance(exc, AuthError):
+                raise
+            raise AuthError("小程序登录服务暂时不可用，可使用短信验证码", 503) from None
+        finally:
+            if self.http_client is None:
+                await http.aclose()
+        error = str(body.get("errcode") or "0")
+        if error in {"40029", "40163"}:
+            raise AuthError("小程序登录凭证已失效，请重试", 401)
+        open_id = body.get("openid")
+        if error != "0" or not isinstance(open_id, str) or not open_id:
+            raise AuthError("小程序登录服务暂时不可用，可使用短信验证码", 503)
+        return open_id
+
+    async def _authenticate_miniapp_account(
+        self, account: Mapping[str, Any], form: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any], str]:
+        if int(account.get("status") or 0) != 1:
+            raise AuthError("小程序身份登录已被停用，请联系管理员", 403)
+        user_id = int(account["user_id"])
+        user = await self.repository.find_user(user_id)
+        if not user or not user_is_active(user):
+            raise AuthError("用户已被禁用", 403)
+        mobile = str(user.get("mobile") or "").strip()
+        mobile_account = await self.repository.find_account(mobile, "mobile", self.account_domain) if mobile else None
+        if not mobile_account or int(mobile_account["user_id"]) != user_id or int(mobile_account.get("status") or 0) != 1:
+            raise AuthError("手机号登录已被停用，请联系管理员", 403)
+        return dict(account), dict(user), str(form.get("scope") or "all")
+
     async def _verify_wechat_phone(
-        self, client: Mapping[str, Any], form: Mapping[str, Any]
+        self, client: Mapping[str, Any], form: Mapping[str, Any], *, open_id: str = ""
     ) -> str:
         """Consume WeChat's phone grant; never trust a client-supplied phone number."""
         app_id = str(form.get("wx_app_id") or "")
@@ -947,8 +995,11 @@ class AuthService:
                         raise AuthError("微信登录服务配置异常，请联系管理员", 503)
                     cached = {"token": token}
                     await self.cache.set_json(key, cached, min(expires - 120, 7000))
+            grant = {"code": code}
+            if open_id:
+                grant["openid"] = open_id
             result = await http.post("https://api.weixin.qq.com/wxa/business/getuserphonenumber",
-                                     params={"access_token": cached["token"]}, json={"code": code})
+                                     params={"access_token": cached["token"]}, json=grant)
             body = self._wechat_result(result)
             if str(body.get("errcode") or "0") in {"40001", "40014", "42001"}:
                 await self.cache.delete(key)
@@ -976,10 +1027,24 @@ class AuthService:
     async def _authenticate_wechat_phone(
         self, client: Mapping[str, Any], form: Mapping[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any], str]:
-        mobile = await self._verify_wechat_phone(client, form)
+        open_id = ""
+        subject = ""
+        binding = None
+        if "wx_login_code" in form:
+            open_id = await self._verify_miniapp_identity(client, form)
+            subject = _hash_token(json.dumps([client.get("appId"), form.get("wx_app_id"), open_id]))
+            binding = await self.repository.find_account(subject, "miniapp_wechat", self.account_domain)
+            if not form.get("wx_phone_code"):
+                if binding is None:
+                    raise AuthError("请首次验证手机号", 409, "miniapp_phone_required")
+                return await self._authenticate_miniapp_account(binding, form)
+        mobile = await self._verify_wechat_phone(client, form, open_id=open_id)
         users = await self.repository.find_users_by_mobile(mobile)
         if not users:
-            raise AuthError("该微信手机号未关联可用的平台账号，请联系管理员", 403)
+            if not subject:
+                raise AuthError("该微信手机号未关联可用的平台账号，请联系管理员", 403)
+            await self._auto_register_verified_mobile_account(client, mobile)
+            users = await self.repository.find_users_by_mobile(mobile)
         if len(users) != 1:
             raise AuthError("手机号关联多个平台账号，请联系管理员处理", 409)
         user = users[0]
@@ -998,6 +1063,15 @@ class AuthService:
             account = await self.repository.find_account(mobile, "mobile", self.account_domain)
         if not account or int(account.get("status") or 0) != 1:
             raise AuthError("手机号登录初始化失败，请稍后重试", 503)
+        if subject:
+            if binding and int(binding["user_id"]) != int(user["user_id"]):
+                raise AuthError("该小程序身份已绑定其他账号，请使用短信或账号密码登录", 409)
+            if binding is None:
+                try:
+                    binding = await self.repository.bind_miniapp_account(int(user["user_id"]), subject, self.account_domain)
+                except ValueError as exc:
+                    raise AuthError(str(exc), 409) from None
+            return await self._authenticate_miniapp_account(binding, form)
         return dict(account), dict(user), str(form.get("scope") or "all")
 
     async def bind_wechat_mobile(self, token: str, form: Mapping[str, Any]) -> dict[str, Any]:
