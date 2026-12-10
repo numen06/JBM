@@ -16,6 +16,8 @@ from sqlalchemy import text
 
 
 MODES = {"authority", "shadow", "redis"}
+USER_PROFILE_FIELDS = ("name", "nickname", "avatar", "email", "mobile")
+USER_PROFILE_TTL_SECONDS = 24 * 60 * 60
 session_request_id: ContextVar[str] = ContextVar("session_request_id", default="")
 
 
@@ -61,10 +63,22 @@ async def policy_window(engine) -> tuple[tuple[str, int], int | None]:
     return (str(generation), int(revision)), None if seconds is None else max(0, int(seconds))
 
 
-def auth_session_key(token: str, *, identity: bool = False, actor_tenant: str = "") -> str:
+def auth_session_key(token: str, *, identity: bool = False, actor_tenant: str = "", identity_version: int = 1) -> str:
     kind = "identity" if identity else "control"
     actor = f"{actor_tenant}:" if identity and actor_tenant else ""
-    return f"shared_{kind}:v1:{actor}" + hashlib.sha256(token.encode()).hexdigest()
+    version = identity_version if identity else 1
+    return f"shared_{kind}:v{version}:{actor}" + hashlib.sha256(token.encode()).hexdigest()
+
+
+def user_profile_revision(profile: Mapping) -> str:
+    contents = json.dumps(profile, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(contents.encode()).hexdigest()
+
+
+def user_profile_key(user_id: int | str, profile_revision: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", profile_revision):
+        raise ValueError("Invalid user profile revision")
+    return f"shared_user_profile:v1:{int(user_id)}:{profile_revision}"
 
 
 def shared_control_proof_key(authorization: str) -> str:
@@ -171,11 +185,15 @@ class SharedControlSession:
         proof_key = auth_session_key(token, identity=identity, actor_tenant=actor_tenant)
         digest = proof_key.rsplit(":", 1)[1]
         keys = ("access:" + digest, "revoked:" + claims["jti"], proof_key)
+        if identity:
+            keys += (auth_session_key(token, identity=True, actor_tenant=actor_tenant, identity_version=2),)
         async with self.redis.client.pipeline(transaction=False) as pipe:
             for key in keys:
                 pipe.get(self.prefix + ":" + key)
             pipe.info("server")
-            access, revoked, proof, server = await pipe.execute()
+            access, revoked, legacy_proof, *latest_proof, server = await pipe.execute()
+        split_profile = bool(latest_proof and latest_proof[0])
+        proof = latest_proof[0] if split_profile else legacy_proof
         if revoked:
             return "revoked", None, None
         if not access or not proof:
@@ -196,13 +214,17 @@ class SharedControlSession:
                 or str(proof.get("user")) != str(claims["user_id"])
                 or time.time() >= proof.get("deadline", 0)):
             return "miss", None, None
+        keys = ("revoked:" + claims["jti"], "refresh_family_revoked:" + family, "session_policy:" + family,
+                "access:" + digest)
+        if split_profile:
+            profile_revision = proof["profileRevision"]
+            keys += (user_profile_key(claims["user_id"], profile_revision),)
         async with self.redis.client.pipeline(transaction=False) as pipe:
             # Recheck individual revocation in the final read alongside the whole-family tombstone.
-            for key in ("revoked:" + claims["jti"], "refresh_family_revoked:" + family, "session_policy:" + family,
-                        "access:" + digest):
+            for key in keys:
                 pipe.get(self.prefix + ":" + key)
             pipe.info("server")
-            revoked, family_revoked, policy, current_access, current_server = await pipe.execute()
+            revoked, family_revoked, policy, current_access, *profile_values, current_server = await pipe.execute()
         if revoked or family_revoked:
             return "revoked", None, None
         if (not isinstance(current_server, dict) or current_server.get("run_id") != redis_epoch
@@ -221,4 +243,12 @@ class SharedControlSession:
             or (actor_tenant and str(record.get("tenantId")) != actor_tenant)
         ):
             return "miss", None, None
+        if split_profile:
+            if not profile_values[0]:
+                return "miss", None, None
+            profile = json.loads(profile_values[0])
+            if (not isinstance(profile, dict) or set(profile) != set(USER_PROFILE_FIELDS)
+                    or user_profile_revision(profile) != profile_revision):
+                return "miss", None, None
+            record = {**record, **profile}
         return "active", record, proof_revision

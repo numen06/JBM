@@ -434,7 +434,10 @@ class AuthRepository:
         account_match = "a.account = :account AND a.account_type = :account_type AND a.domain = :domain"
         source = "base_account a"
         condition = account_match
-        user_fields = ("user_id", "user_name", "user_type", "company_id", "department_id", "status", "close_time")
+        user_fields = (
+            "user_id", "user_name", "user_type", "company_id", "department_id", "status", "close_time",
+            "nick_name", "real_name", "avatar", "email", "mobile",
+        )
         fields = ""
         join = ""
         if user_id is not None:

@@ -30,8 +30,9 @@ from jbm_cluster_py.integrations.redis import RedisClient
 from jbm_cluster_py.common.security import validate_password
 from jbm_cluster_py.common.admin_security import AdminAccessPolicy
 from jbm_cluster_py.common.shared_session import (
-    auth_session_key, control_revision, policy_window, session_policy_version,
-    session_request_id, shared_session_mode,
+    USER_PROFILE_FIELDS, USER_PROFILE_TTL_SECONDS, auth_session_key, control_revision,
+    policy_window, session_policy_version, session_request_id, shared_session_mode,
+    user_profile_key, user_profile_revision,
 )
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -1426,9 +1427,20 @@ class AuthService:
                 if identity is not None:
                     identity_deadline = deadline if grant_deadline is None else min(deadline, grant_deadline)
                     if identity_deadline > now:
-                        await self.cache.set_json(auth_session_key(token, identity=True, actor_tenant=actor_tenant), {
-                            **proof, "deadline": identity_deadline, "identity": identity, "actorTenant": actor_tenant,
-                        }, identity_deadline - now)
+                        profile = {field: identity.get(field) for field in USER_PROFILE_FIELDS}
+                        profile_revision = user_profile_revision(profile)
+                        await self.cache.set_json(
+                            user_profile_key(claims["user_id"], profile_revision), profile, USER_PROFILE_TTL_SECONDS,
+                        )
+                        await self.cache.set_json(
+                            auth_session_key(token, identity=True, actor_tenant=actor_tenant, identity_version=2),
+                            {
+                                **proof, "deadline": identity_deadline, "actorTenant": actor_tenant,
+                                "profileRevision": profile_revision,
+                                "identity": {key: value for key, value in identity.items() if key not in USER_PROFILE_FIELDS},
+                            },
+                            identity_deadline - now,
+                        )
         except (TimeoutError, RedisError):
             logger.warning("Shared session publication unavailable")
 
@@ -1450,10 +1462,7 @@ class AuthService:
         fence_at = time.perf_counter()
         identity_reads = getattr(self.repository, "identity_reads", nullcontext)
         async with identity_reads():
-            if eligibility is None:
-                await self._require_current_access(claims, state)
-            else:
-                await self._require_current_access(claims, state, shared=eligibility)
+            user = await self._require_current_access(claims, state, shared=eligibility)
             role_context = await self._current_role_context(claims)
             home_root = role_context[1]
             scoped = bool(actor_tenant and actor_tenant != str(claims.get("tenant_id") or ""))
@@ -1476,7 +1485,7 @@ class AuthService:
             await self._check_session_policy(state, policy)
         identity = self._session_identity_payload(
             claims, role_context[0], role_context[1], permissions, policy,
-            scoped=scoped, organization_member=membership.get("code") == "enterprise-invite",
+            user=user, scoped=scoped, organization_member=membership.get("code") == "enterprise-invite",
         )
         if eligibility and eligibility.get("eligible"):
             await self._publish_shared_control(
@@ -1491,16 +1500,21 @@ class AuthService:
         return identity
 
     def _session_identity_payload(self, claims, roles, root, permissions, policy, *,
-                                  scoped=False, organization_member=False):
+                                  user=None, scoped=False, organization_member=False):
+        profile = {field: claims.get(field) for field in USER_PROFILE_FIELDS}
+        if user is not None:
+            profile = {
+                "name": user.get("real_name") or user.get("nick_name") or user.get("user_name") or str(user["user_id"]),
+                "nickname": user.get("nick_name"),
+                "avatar": user.get("avatar"),
+                "email": user.get("email"),
+                "mobile": user.get("mobile"),
+            }
         return {
             "sub": claims.get("sub"),
             "userId": claims.get("user_id"),
             "username": claims.get("username"),
-            "name": claims.get("name"),
-            "nickname": claims.get("nickname"),
-            "avatar": claims.get("avatar"),
-            "email": claims.get("email"),
-            "mobile": claims.get("mobile"),
+            **profile,
             "clientId": claims.get("client_id"),
             "appId": claims.get("app_id"),
             "tenantId": claims.get("tenant_id"),
@@ -1838,7 +1852,7 @@ class AuthService:
 
     async def _require_current_access(
         self, claims: Mapping[str, Any], state: Mapping[str, Any], *, shared: dict | None = None,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         client = await self.repository.find_client(str(claims.get("client_id") or ""))
         if not client:
             raise AuthError("客户端已失效", 401)
@@ -1847,19 +1861,19 @@ class AuthService:
                 raise AuthError("客户端scope授权已失效", 403, "invalid_scope")
             return
         if shared is None:
-            await self._require_user_current_access(claims, state)
-        else:
-            await self._require_user_current_access(claims, state, shared=shared)
+            return await self._require_user_current_access(claims, state)
+        return await self._require_user_current_access(claims, state, shared=shared)
 
     async def _require_user_current_access(
         self, claims: Mapping[str, Any], state: Mapping[str, Any], *, shared: dict | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
         user = (await self._require_session_identity(int(claims["user_id"]), state) if shared is None
                 else await self._require_session_identity(int(claims["user_id"]), state, shared=shared))
         if str(user.get("user_name") or "") != "admin":
             tenant_id = int(user.get("company_id") or 0)
             if tenant_id != int(claims.get("tenant_id") or 0) or not await self.repository.tenant_app_enabled(tenant_id, int(claims.get("app_id") or 0)):
                 raise AuthError("租户应用授权已失效", 403)
+        return user
 
     async def _require_session_identity(
         self, user_id: int, state: Mapping[str, Any], *, shared: dict | None = None,
@@ -2648,7 +2662,7 @@ class AuthService:
                 )) or (not root and str(claims.get("username") or "").lower() == "admin"):
                     return
                 identity = self._session_identity_payload(
-                    claims, roles, root, [str(item) for item in permissions if item], policy,
+                    claims, roles, root, [str(item) for item in permissions if item], policy, user=user,
                 )
                 await self._publish_shared_control(
                     token, claims, state, policy, revision, eligibility.get("key_deadline"),
