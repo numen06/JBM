@@ -100,6 +100,8 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
 
         async with repo.engine.begin() as conn:
             await conn.execute(text("UPDATE base_org SET org_type='enterprise',org_name='验证企业' WHERE id=:org"), {"org": org})
+            await conn.execute(text("UPDATE base_user SET nick_name='邀请管理员' WHERE user_id=:user"),
+                               {"user": int(owner_info["userId"])})
             await conn.execute(text("""
                 INSERT INTO base_role(role_id,app_id,role_code,role_name,status)
                 VALUES (81,1000,'iot_viewer','成员',1),(82,1000,'iot_admin','管理员',1)
@@ -167,6 +169,7 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
                                              json={"mobile": mobile})
             assert not_registered.status_code == 200
             mobile_code = not_registered.json()["result"]["code"]
+            assert (await http.post(f"{prefix}/preview", json={"code": mobile_code})).status_code == 401
             assert (await http.post(f"{prefix}/preview", headers=session(other["access_token"]),
                                     json={"code": mobile_code})).status_code == 404
             assert (await http.post(f"{prefix}/accept", json={"code": mobile_code})).status_code == 401
@@ -182,7 +185,11 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
             assert registered.status_code == 200, registered.json()
             mobile_session = session(registered.json()["access_token"])
             preview = await http.post(f"{prefix}/preview", headers=mobile_session, json={"code": mobile_code})
-            assert preview.json()["result"]["joined"] is False
+            assert preview.json()["result"] == {
+                "organizationId": str(org), "organizationName": "验证企业", "joined": False,
+                "inviterName": "邀请管理员", "invitedRole": "iot_viewer",
+                "expiresAt": not_registered.json()["result"]["expiresAt"],
+            }
             joined = await http.post(f"{prefix}/accept", headers=mobile_session, json={"code": mobile_code})
             assert joined.json()["result"]["joined"] is True
             assert await permissions(session(registered.json()["access_token"], org)) == [
@@ -193,9 +200,9 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
 
             code = await invite()
             preview = await http.post(f"{prefix}/preview", headers=home_session, json={"code": code})
-            assert preview.json()["result"] == {
-                "organizationId": str(org), "organizationName": "验证企业", "joined": False,
-            }
+            details = preview.json()["result"]
+            assert (details["inviterName"], details["invitedRole"], details["joined"]) == ("邀请管理员", "iot_viewer", False)
+            assert details["expiresAt"].endswith("Z")
             assert (await http.post(f"{prefix}/accept", headers=session(other["access_token"]), json={"code": code})).status_code == 404
             accepted = await asyncio.gather(join(code), join(code))
             assert all(response.status_code == 200 and response.json()["result"]["joined"] for response in accepted)

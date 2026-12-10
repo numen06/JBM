@@ -15,6 +15,9 @@ from jbm_cluster_py.common.result import ok
 from .access import is_platform, tenant_id
 
 
+INVITED_ROLE = "iot_viewer"
+
+
 def _time() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -180,10 +183,9 @@ class OrganizationMembership:
             current = await self.member(conn, tenant, user, lock=accept)
             if invite["accepted_at"] is not None and not current:
                 raise HTTPException(410, "已退出或被移出，请使用新的邀请")
+            if invite["accepted_at"] is None and not await self.admin(conn, org, app, invite["issuer_id"]):
+                raise HTTPException(410, "邀请人已失去组织管理权限")
             if accept and invite["accepted_at"] is None:
-                # A revoked inviter cannot leave a still-effective invitation.
-                if not await self.admin(conn, org, app, invite["issuer_id"]):
-                    raise HTTPException(410, "邀请人已失去组织管理权限")
                 if not current:
                     params = {"id": secrets.randbits(62), "tenant": tenant, "user": user}
                     await conn.execute(text("""
@@ -194,14 +196,26 @@ class OrganizationMembership:
                         INSERT INTO base_user_org (id,user_id,org_id,code,create_time,update_time)
                         VALUES (:id,:user,:tenant,'enterprise-invite',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
                     """), params)
-                    await self.role(conn, tenant, app, user, "iot_viewer")
+                    await self.role(conn, tenant, app, user, INVITED_ROLE)
                 await conn.execute(text("""
                     UPDATE base_organization_invite
                     SET accepted_at=:now, invitee_id=:user, invitee_mobile_digest=NULL
                     WHERE digest=:digest
                 """), {"now": _time(), "user": user, "digest": digest})
-            return {"organizationId": str(tenant), "organizationName": org["org_name"],
-                    "joined": accept or bool(current)}
+            issuer = await self.row(conn, """
+                SELECT nick_name, mobile, email FROM base_user WHERE user_id=:user
+            """, {"user": invite["issuer_id"]})
+            inviter_name = (issuer["nick_name"] or "").strip() if issuer else ""
+            if issuer and inviter_name in (issuer["mobile"], issuer["email"]):
+                inviter_name = ""
+            return {
+                "organizationId": str(tenant),
+                "organizationName": org["org_name"],
+                "joined": accept or bool(current),
+                "inviterName": inviter_name,
+                "invitedRole": INVITED_ROLE,
+                "expiresAt": datetime.fromisoformat(str(invite["expires_at"])).isoformat() + "Z",
+            }
 
     async def personal_workspace(self, conn, user, app):
         personal = await self.row(conn, """
