@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+from functools import partial
 from typing import Any, Mapping
 
 from fastapi import HTTPException
 from jbm_cluster_py.common.masterdata import PageForm, java_page
+from jbm_cluster_py.common.shared_session import ScopedAuthorizationCache, control_revision, policy_window, shared_session_mode
 from jbm_cluster_py.platform.center.modules.governance.application.access import (
     is_platform,
     is_platform_authority,
@@ -20,8 +22,9 @@ from jbm_cluster_py.platform.center.modules.governance.domain.ports import Gover
 
 
 class GovernanceService:
-    def __init__(self, repository: GovernanceRepository) -> None:
+    def __init__(self, repository: GovernanceRepository, *, redis=None) -> None:
         self.repository = repository
+        self.redis = redis
 
     async def _navigation_scope(self, identity: Mapping[str, Any], requested: str | None) -> int:
         from fastapi import HTTPException
@@ -264,7 +267,15 @@ class GovernanceService:
         if app is None or user is None:
             return []
         home = str(tenant_id(identity))
-        return [row for row in await self.repository.list_organization_contexts(user, app)
+        cache_options = {}
+        if self.redis is not None and shared_session_mode() == "redis":
+            repository = self.repository
+            cache = ScopedAuthorizationCache(self.redis.client)
+            cache_options["direct_members"] = await cache.resolve(
+                "organization-memberships", (user, app), partial(policy_window, repository.engine),
+                partial(control_revision, repository.engine), partial(repository.list_direct_organization_contexts, user, app),
+            )
+        return [row for row in await self.repository.list_organization_contexts(user, app, **cache_options)
                 if row["actorTenantId"] == home or row["organizationType"] in {"enterprise", "company"}]
 
     async def feature_context(self, identity: Mapping[str, Any]) -> dict[str, Any]:

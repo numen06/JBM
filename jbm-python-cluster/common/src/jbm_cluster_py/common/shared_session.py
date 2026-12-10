@@ -13,11 +13,13 @@ from contextvars import ContextVar
 import httpx
 from redis.exceptions import RedisError
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 
 MODES = {"authority", "shadow", "redis"}
 USER_PROFILE_FIELDS = ("name", "nickname", "avatar", "email", "mobile")
 USER_PROFILE_TTL_SECONDS = 24 * 60 * 60
+USER_AUTHORIZATION_FIELDS = ("roles", "admin", "permissions", "departmentId", "organizationMembership")
 session_request_id: ContextVar[str] = ContextVar("session_request_id", default="")
 
 
@@ -79,6 +81,51 @@ def user_profile_key(user_id: int | str, profile_revision: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{64}", profile_revision):
         raise ValueError("Invalid user profile revision")
     return f"shared_user_profile:v1:{int(user_id)}:{profile_revision}"
+
+
+def user_authorization_key(identity: Mapping, revision: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise ValueError("Invalid user authorization revision")
+    scope = (int(identity["userId"]), int(identity["appId"]), int(identity.get("tenantId") or 0),
+             bool(identity.get("organizationContext")))
+    return "shared_user_authorization:v1:" + ":".join(map(str, (*scope, revision)))
+
+
+class ScopedAuthorizationCache:
+    """Reuse a database-fenced access result across sessions for the same scope."""
+
+    def __init__(self, redis, *, prefix: str = "jbm:authz"):
+        self.redis = redis
+        self.prefix = prefix.rstrip(":")
+
+    async def resolve(self, kind, scope, snapshot, current, load):
+        if self.redis is None:
+            return await load()
+        started = time.time()
+        try:
+            async with asyncio.timeout(.20):
+                versions, lifetime = await snapshot()
+                deadline = started + min(300, lifetime if lifetime is not None else 300)
+                digest = user_profile_revision({"scope": scope, "versions": versions})
+                key = f"{self.prefix}:{kind}:v1:{digest}"
+                raw = await self.redis.get(key)
+                if raw:
+                    entry = json.loads(raw)
+                    expires_at = min(entry["deadline"], deadline)
+                    if expires_at > time.time() and await current() == versions and expires_at > time.time():
+                        return entry["value"]
+        except (TimeoutError, RedisError, SQLAlchemyError, ValueError, TypeError, KeyError):
+            return await load()
+        value = await load()
+        try:
+            async with asyncio.timeout(.18):
+                if await current() == versions:
+                    remaining = int((deadline - time.time()) * 1000)
+                    if remaining > 0:
+                        await self.redis.set(key, json.dumps({"deadline": deadline, "value": value}), px=remaining)
+        except (TimeoutError, RedisError, SQLAlchemyError, TypeError, ValueError):
+            pass
+        return value
 
 
 def shared_control_proof_key(authorization: str) -> str:
@@ -186,14 +233,16 @@ class SharedControlSession:
         digest = proof_key.rsplit(":", 1)[1]
         keys = ("access:" + digest, "revoked:" + claims["jti"], proof_key)
         if identity:
-            keys += (auth_session_key(token, identity=True, actor_tenant=actor_tenant, identity_version=2),)
+            keys += tuple(auth_session_key(token, identity=True, actor_tenant=actor_tenant, identity_version=version)
+                          for version in (2, 3))
         async with self.redis.client.pipeline(transaction=False) as pipe:
             for key in keys:
                 pipe.get(self.prefix + ":" + key)
             pipe.info("server")
             access, revoked, legacy_proof, *latest_proof, server = await pipe.execute()
-        split_profile = bool(latest_proof and latest_proof[0])
-        proof = latest_proof[0] if split_profile else legacy_proof
+        split_authorization = bool(latest_proof and latest_proof[-1])
+        split_profile = bool(latest_proof and any(latest_proof))
+        proof = next((value for value in reversed(latest_proof) if value), legacy_proof)
         if revoked:
             return "revoked", None, None
         if not access or not proof:
@@ -219,6 +268,9 @@ class SharedControlSession:
         if split_profile:
             profile_revision = proof["profileRevision"]
             keys += (user_profile_key(claims["user_id"], profile_revision),)
+        if split_authorization:
+            authorization_revision = proof["authorizationRevision"]
+            keys += (user_authorization_key(proof["identity"], authorization_revision),)
         async with self.redis.client.pipeline(transaction=False) as pipe:
             # Recheck individual revocation in the final read alongside the whole-family tombstone.
             for key in keys:
@@ -239,6 +291,7 @@ class SharedControlSession:
         if identity and (
             not isinstance(record, dict)
             or str(record.get("userId")) != str(claims["user_id"])
+            or (split_authorization and str(record.get("appId")) != str(claims.get("app_id")))
             or str(proof.get("actorTenant") or "") != actor_tenant
             or (actor_tenant and str(record.get("tenantId")) != actor_tenant)
         ):
@@ -251,4 +304,13 @@ class SharedControlSession:
                     or user_profile_revision(profile) != profile_revision):
                 return "miss", None, None
             record = {**record, **profile}
+        if split_authorization:
+            if not profile_values[1]:
+                return "miss", None, None
+            grants = json.loads(profile_values[1])
+            if (not isinstance(grants, dict) or not {"roles", "admin", "permissions"} <= grants.keys()
+                    or not grants.keys() <= set(USER_AUTHORIZATION_FIELDS)
+                    or user_profile_revision(grants) != authorization_revision):
+                return "miss", None, None
+            record = {**record, **grants}
         return "active", record, proof_revision

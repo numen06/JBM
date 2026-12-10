@@ -43,7 +43,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     configure_logging()
     init_telemetry(app_config.telemetry)
     repository = SqlGovernanceRepository(app_config.database)
-    service = GovernanceService(repository)
+    nonce_redis = RedisClient(app_config.redis)
+    service = GovernanceService(repository, redis=nonce_redis)
     store = CrudStore(repository.engine)
     admin_policy = AdminAccessPolicy(app_config.get("jbm.admin-access", {}) or {})
     client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0), trust_env=False)
@@ -55,7 +56,6 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         app_config.get("jbm.security.password-policy", {}) or {},
     )
     auth = CenterAuthClient(dict(app_config.get("jbm.center.security", {}) or {}), client)
-    nonce_redis = RedisClient(app_config.redis)
     shared_session_config = dict(app_config.get("jbm.shared-session", {}) or {})
     read_url = os.getenv("JBM_SHARED_SESSION_READ_URL") or shared_session_config.get("read-url")
     session_reader = RedisClient({"enabled": True, "url": read_url}) if read_url else nonce_redis

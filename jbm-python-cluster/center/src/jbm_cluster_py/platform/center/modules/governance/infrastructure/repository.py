@@ -376,9 +376,8 @@ class SqlGovernanceRepository:
             WHERE approval.tenant_id=:tenant_id AND approval.app_id=:app_id AND approval.status=1
         """, {"tenant_id": tenant_id, "app_id": app_id, "user_id": user_id}))
 
-    async def list_organization_contexts(self, user_id: int, app_id: int) -> list[dict[str, Any]]:
-        params = {"user_id": user_id, "app_id": app_id}
-        members = await self._all("""
+    async def list_direct_organization_contexts(self, user_id: int, app_id: int) -> list[dict[str, Any]]:
+        return await self._all("""
             SELECT org.id AS actor_tenant_id, org.id AS resource_tenant_id,
                    org.org_name AS tenant_name, org.org_type AS organization_type
             FROM base_user_org member
@@ -387,7 +386,12 @@ class SqlGovernanceRepository:
             JOIN base_tenant_app app ON app.tenant_id=org.id AND app.app_id=:app_id AND app.status=1
             WHERE member.user_id=:user_id
               AND (member.expire_time IS NULL OR member.expire_time>CURRENT_TIMESTAMP)
-        """, params)
+        """, {"user_id": user_id, "app_id": app_id})
+
+    async def list_organization_contexts(
+        self, user_id: int, app_id: int, *, direct_members=None,
+    ) -> list[dict[str, Any]]:
+        members = list(direct_members) if direct_members is not None else await self.list_direct_organization_contexts(user_id, app_id)
         delegated = await self._all("""
             SELECT DISTINCT d.operator_tenant_id AS actor_tenant_id, operator.org_name AS actor_tenant_name,
                    d.owner_tenant_id AS resource_tenant_id, owner.org_name AS tenant_name,
@@ -399,7 +403,7 @@ class SqlGovernanceRepository:
             WHERE d.operator_user_id=:user_id AND d.app_id=:app_id AND d.status=1
               AND (d.valid_from IS NULL OR d.valid_from<=CURRENT_TIMESTAMP)
               AND d.valid_to>CURRENT_TIMESTAMP
-        """, params)
+        """, {"user_id": user_id, "app_id": app_id})
         available = {str(row["actorTenantId"]) for row in members}
         eligible = {}
         for row in delegated:

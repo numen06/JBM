@@ -30,9 +30,9 @@ from jbm_cluster_py.integrations.redis import RedisClient
 from jbm_cluster_py.common.security import validate_password
 from jbm_cluster_py.common.admin_security import AdminAccessPolicy
 from jbm_cluster_py.common.shared_session import (
-    USER_PROFILE_FIELDS, USER_PROFILE_TTL_SECONDS, auth_session_key, control_revision,
+    USER_AUTHORIZATION_FIELDS, USER_PROFILE_FIELDS, USER_PROFILE_TTL_SECONDS, auth_session_key, control_revision,
     policy_window, session_policy_version, session_request_id, shared_session_mode,
-    user_profile_key, user_profile_revision,
+    user_authorization_key, user_profile_key, user_profile_revision,
 )
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -1432,12 +1432,20 @@ class AuthService:
                         await self.cache.set_json(
                             user_profile_key(claims["user_id"], profile_revision), profile, USER_PROFILE_TTL_SECONDS,
                         )
+                        grants = {key: identity[key] for key in USER_AUTHORIZATION_FIELDS if key in identity}
+                        authorization_revision = user_profile_revision(grants)
                         await self.cache.set_json(
-                            auth_session_key(token, identity=True, actor_tenant=actor_tenant, identity_version=2),
+                            user_authorization_key(identity, authorization_revision), grants,
+                            max(identity_deadline - now, USER_PROFILE_TTL_SECONDS),
+                        )
+                        await self.cache.set_json(
+                            auth_session_key(token, identity=True, actor_tenant=actor_tenant, identity_version=3),
                             {
                                 **proof, "deadline": identity_deadline, "actorTenant": actor_tenant,
                                 "profileRevision": profile_revision,
-                                "identity": {key: value for key, value in identity.items() if key not in USER_PROFILE_FIELDS},
+                                "authorizationRevision": authorization_revision,
+                                "identity": {key: value for key, value in identity.items()
+                                             if key not in USER_PROFILE_FIELDS and key not in USER_AUTHORIZATION_FIELDS},
                             },
                             identity_deadline - now,
                         )
@@ -1520,7 +1528,7 @@ class AuthService:
             "tenantId": claims.get("tenant_id"),
             **({"organizationContext": True} if scoped else {}),
             **({"organizationMembership": "organization"} if organization_member else {}),
-            "departmentId": claims.get("department_id"),
+            "departmentId": user.get("department_id") if user is not None and not scoped else claims.get("department_id"),
             "userType": claims.get("user_type"),
             "roles": roles,
             "admin": root,

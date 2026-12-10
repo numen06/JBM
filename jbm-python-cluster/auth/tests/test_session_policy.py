@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import text
 
 from jbm_cluster_py.common.auth import UserInfoAuthClient
-from jbm_cluster_py.common.shared_session import USER_PROFILE_FIELDS, auth_session_key
+from jbm_cluster_py.common.shared_session import USER_AUTHORIZATION_FIELDS, USER_PROFILE_FIELDS, auth_session_key
 from jbm_cluster_py.platform.auth import service as module
 from jbm_cluster_py.platform.auth.repository import AuthRepository
 from jbm_cluster_py.platform.auth.service import AuthError, _hash_token
@@ -47,14 +47,14 @@ async def test_shared_session_and_identity_follow_token_and_scheduled_permission
     claims = {"exp": clock[0] + 3600, "aud": "web", "client_id": "client", "user_id": 2}
     state = {"familyId": "test-family"}
     policy = {"lastActivityAt": clock[0]}
-    identity = {"userId": 2}
+    identity = {"userId": 2, "appId": 20, "tenantId": 10, "roles": [], "admin": False, "permissions": []}
     await auth._publish_shared_control("token", claims, state, policy, revision, None, identity=identity)
-    assert [call.args[2] for call in auth.cache.set_json.await_args_list] == [3600, 86400, 3600]
+    assert [call.args[2] for call in auth.cache.set_json.await_args_list] == [3600, 86400, 86400, 3600]
 
     auth.cache.set_json.reset_mock()
     await auth._publish_shared_control("token", claims, state, policy, revision, None,
                                       identity=identity, grant_deadline=clock[0] + 300)
-    assert [call.args[2] for call in auth.cache.set_json.await_args_list] == [3600, 86400, 300]
+    assert [call.args[2] for call in auth.cache.set_json.await_args_list] == [3600, 86400, 86400, 300]
 
 
 @pytest.mark.asyncio
@@ -115,20 +115,27 @@ async def test_user_profile_is_shared_across_independent_terminal_sessions(monke
             assert len(profile_keys) == 1
             assert await reader.redis.client.ttl(profile_keys[0]) > 23 * 3600
             identities = [
-                await reader_cache.get_json(auth_session_key(token, identity=True, identity_version=2))
+                await reader_cache.get_json(auth_session_key(token, identity=True, identity_version=3))
                 for token in tokens.values()
             ]
             assert len({snapshot["profileRevision"] for snapshot in identities}) == 1
-            assert all(set(USER_PROFILE_FIELDS).isdisjoint(snapshot["identity"]) for snapshot in identities)
+            assert len({snapshot["authorizationRevision"] for snapshot in identities}) == 1
+            moved = set(USER_PROFILE_FIELDS) | set(USER_AUTHORIZATION_FIELDS)
+            assert all(moved.isdisjoint(snapshot["identity"]) for snapshot in identities)
+            grants = [key async for key in reader.redis.client.scan_iter(reader_cache.prefix + ":shared_user_authorization:v1:7:*")]
+            assert len(grants) == 1
 
             # A profile edit fences both existing proofs. The unchanged JWTs
             # each rebuild authorization and share the newly read profile.
             async with engine.begin() as conn:
                 await conn.execute(text("UPDATE base_user SET nick_name='After' WHERE user_id=7"))
+            repo.user_authorities = AsyncMock(return_value=["READ", "OPERATE"])
             for token in tokens.values():
                 assert auth.signer.verify(token)["nickname"] == "Before"
-                assert (await sdk.authenticate("Bearer " + token))["nickname"] == "After"
-                assert (await sdk.authenticate("Bearer " + token))["nickname"] == "After"
+                for _ in range(2):
+                    identity = await sdk.authenticate("Bearer " + token)
+                    assert identity["nickname"] == "After"
+                    assert identity["permissions"] == ["READ", "OPERATE"]
             assert sdk._authenticate_authority.await_count == 3
             await auth.logout(tokens["web"])
             with pytest.raises(PermissionError, match="登录会话已失效"):

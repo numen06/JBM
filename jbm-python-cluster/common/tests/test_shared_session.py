@@ -3,9 +3,10 @@ import time
 
 import pytest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jbm_cluster_py.common.shared_session import SharedControlSession, auth_session_key, session_policy_matches, session_policy_version
+from jbm_cluster_py.common.shared_session import ScopedAuthorizationCache, SharedControlSession, auth_session_key, session_policy_matches, session_policy_version
 import jwt
 
 
@@ -107,3 +108,29 @@ def test_sdk_defaults_to_redis_and_accepts_rest_override(monkeypatch):
 
     monkeypatch.setenv("JBM_SHARED_SESSION_MODE", "REST")
     assert shared_session_mode({"mode": "redis"}) == "authority"
+
+
+@pytest.mark.asyncio
+async def test_authorization_cache_reuses_scope_and_checks_the_live_revision():
+    values = {}
+    redis = SimpleNamespace(get=AsyncMock(side_effect=values.get),
+                            set=AsyncMock(side_effect=lambda key, value, **_: values.update({key: value})))
+    one, two = ScopedAuthorizationCache(redis), ScopedAuthorizationCache(redis)
+    version = (("accounts", 1), ("projects", 1))
+    snapshot = AsyncMock(return_value=(version, 60))
+    current = AsyncMock(return_value=version)
+    authority = AsyncMock(side_effect=[["41", "42"], ["65"], ["42"], []])
+    scope = (7, 20, 10, False)
+
+    def resolve(cache, scope):
+        return cache.resolve("project-memberships", scope, snapshot, current, authority)
+
+    assert await resolve(one, scope) == ["41", "42"]
+    assert await resolve(two, scope) == ["41", "42"]
+    assert authority.await_count == 1
+    assert await resolve(two, (7, 20, 11, True)) == ["65"]
+    current.return_value = (("accounts", 1), ("projects", 2))
+    assert await resolve(two, scope) == ["42"]
+    snapshot.return_value = (current.return_value, 0)
+    assert await resolve(one, scope) == []
+    assert redis.set.await_count == 2
