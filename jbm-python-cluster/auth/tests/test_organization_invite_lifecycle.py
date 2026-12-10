@@ -92,7 +92,8 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
 
         def upgrade(conn):
             with Operations.context(MigrationContext.configure(conn)):
-                for filename in ("20261207_32_organization_invites.py", "20261210_34_mobile_invites.py"):
+                for filename in ("20261207_32_organization_invites.py", "20261210_34_mobile_invites.py",
+                                 "20261210_35_shared_organization_invites.py"):
                     spec = spec_from_file_location(filename[:-3], migrations / filename)
                     migration = module_from_spec(spec)
                     spec.loader.exec_module(migration)
@@ -197,6 +198,44 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
             ]
             assert (await http.post(f"{prefix}/accept", headers=session(other["access_token"]),
                                     json={"code": mobile_code})).status_code == 404
+
+            shared = f"{prefix}/{org}/invites"
+            queue = f"{prefix}/{org}/join-requests"
+            other_session = session(other["access_token"])
+            approval = await http.post(shared, headers=owner_session, json={"mode": "approval"})
+            assert approval.status_code == 200
+            payload = {"code": approval.json()["result"]["code"]}
+            preview = await http.post(f"{prefix}/preview", headers=other_session, json=payload)
+            assert preview.json()["result"]["joinMode"] == "approval"
+            assert preview.json()["result"]["joinStatus"] == "available"
+            assert (await http.post(f"{prefix}/accept", headers=other_session, json=payload)).status_code == 409
+            applications = await asyncio.gather(*(http.post(
+                f"{prefix}/accept", headers=other_session, json={**payload, "requestApproval": True}
+            ) for _ in range(2)))
+            assert all(response.json()["result"]["joinStatus"] == "pending" for response in applications)
+            assert (await http.get(queue, headers=other_session)).status_code == 403
+            assert (await auth_http.get("/oauth2/userinfo", headers=session(other["access_token"], org))).status_code == 403
+            requests = (await http.get(queue, headers=owner_session)).json()["result"]
+            assert len(requests) == 1
+            decision = f"{queue}/{requests[0]['id']}/decision"
+            assert (await http.post(decision, headers=other_session, json={"decision": "approved"})).status_code == 403
+            assert (await http.post(decision, headers=owner_session, json={"decision": "approved"})).status_code == 200
+            assert (await http.post(decision, headers=owner_session, json={"decision": "approved"})).status_code == 200
+            assert (await http.post(f"{prefix}/preview", headers=other_session, json=payload)).json()["result"]["joined"]
+            assert "iot.platform.read" in await permissions(session(other["access_token"], org))
+            assert (await http.get(queue, headers=owner_session)).json()["result"] == []
+
+            direct = await http.post(shared, headers=owner_session, json={"mode": "direct"})
+            assert direct.status_code == 200
+            direct_payload = {"code": direct.json()["result"]["code"]}
+            assert (await http.post(f"{prefix}/preview", json=direct_payload)).status_code == 401
+            assert (await http.post(f"{prefix}/preview", headers=home_session,
+                                    json=direct_payload)).json()["result"]["joined"] is False
+            assert (await http.post(f"{prefix}/accept", headers=home_session,
+                                    json=direct_payload)).json()["result"]["joined"] is True
+            leave = await verified(org_session, "organization.leave", org)
+            assert (await http.delete(self_path, headers=leave)).status_code == 200
+            assert (await http.post(f"{prefix}/accept", headers=home_session, json=direct_payload)).status_code == 410
 
             code = await invite()
             preview = await http.post(f"{prefix}/preview", headers=home_session, json={"code": code})
