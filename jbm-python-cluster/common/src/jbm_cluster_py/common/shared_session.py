@@ -24,7 +24,7 @@ def valid_session_request_id(value: str) -> str:
 
 
 def shared_session_mode(config: Mapping | None = None) -> str:
-    value = str(os.getenv("JBM_SHARED_SESSION_MODE") or (config or {}).get("mode") or "authority")
+    value = str(os.getenv("JBM_SHARED_SESSION_MODE") or (config or {}).get("mode") or "redis").strip().lower()
     if value == "rest":
         return "authority"
     if value not in MODES:

@@ -96,3 +96,14 @@ async def test_shared_session_revalidates_token_revision_and_lifecycle():
     r.values["test:session_policy:"+fid]=json.dumps({"createdAt":now-7})
     assert await reader.check(auth,revision) == "miss"
     assert await reader.check(auth[:-10]+"XXXXXXXXXX",revision) == "miss"
+
+
+def test_sdk_defaults_to_redis_and_accepts_rest_override(monkeypatch):
+    from jbm_cluster_py.common.shared_session import shared_session_mode
+
+    monkeypatch.delenv("JBM_SHARED_SESSION_MODE", raising=False)
+    assert shared_session_mode() == "redis"
+    assert shared_session_mode({"mode": "rest"}) == "authority"
+
+    monkeypatch.setenv("JBM_SHARED_SESSION_MODE", "REST")
+    assert shared_session_mode({"mode": "redis"}) == "authority"
