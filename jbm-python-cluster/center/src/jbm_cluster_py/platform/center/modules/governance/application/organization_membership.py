@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
+import re
 import secrets
 from typing import Any
 
@@ -32,6 +34,11 @@ def _digest(raw: Any) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _mobile_digest(code: str, mobile: str) -> str:
+    # The random link code salts the phone digest and is never stored with it.
+    return hashlib.sha256(f"{code}:{mobile}".encode()).hexdigest()
+
+
 class OrganizationMembership:
     def __init__(self, engine) -> None:
         self.engine = engine
@@ -59,13 +66,14 @@ class OrganizationMembership:
             raise HTTPException(404, "企业组织不存在或未开通当前应用")
         return row
 
-    async def member(self, conn, tenant: int, user: int):
+    async def member(self, conn, tenant: int, user: int, *, lock: bool = False):
+        locking = " FOR UPDATE" if lock and conn.dialect.name != "sqlite" else ""
         return await self.row(conn, """
             SELECT m.id, m.code, m.expire_time, u.company_id FROM base_user_org m
             JOIN base_user u ON u.user_id=m.user_id AND u.status=1
             WHERE m.org_id=:tenant AND m.user_id=:user
               AND (m.expire_time IS NULL OR m.expire_time>CURRENT_TIMESTAMP)
-        """, {"tenant": tenant, "user": user})
+        """ + locking, {"tenant": tenant, "user": user})
 
     async def admin(self, conn, organization, app: int, user: int) -> bool:
         tenant = organization["id"]
@@ -102,30 +110,61 @@ class OrganizationMembership:
         if not platform and not await self.admin(conn, org, app, caller):
             raise HTTPException(403, "只有当前组织的管理员可以管理成员")
 
-    async def invite(self, tenant, app, issuer, username, platform):
+    async def invite(self, tenant, app, issuer, *, username: str, mobile: str):
         code = secrets.token_urlsafe(32)
         expiry = _time() + timedelta(hours=24)
         async with self.transaction() as conn:
             org = await self.organization(conn, tenant, app, lock=True)
             await self.require_admin(conn, org, app, issuer, False)
-            accounts = (await conn.execute(text("""
-                SELECT user_id FROM base_user WHERE user_name=:username AND status=1
-                ORDER BY user_id LIMIT 2
-            """), {"username": username})).mappings().all()
-            if len(accounts) != 1 or await self.member(conn, tenant, accounts[0]["user_id"]):
+            if mobile:
+                accounts = (await conn.execute(text("""
+                    SELECT DISTINCT u.user_id FROM base_user u
+                    JOIN base_account a ON a.user_id=u.user_id AND a.account=u.mobile
+                    WHERE a.account=:mobile AND a.account_type='mobile' AND a.status=1
+                      AND u.status=1 AND u.close_time IS NULL
+                    ORDER BY u.user_id LIMIT 2
+                """), {"mobile": mobile})).mappings().all()
+            else:
+                accounts = (await conn.execute(text("""
+                    SELECT user_id FROM base_user WHERE user_name=:username AND status=1
+                    ORDER BY user_id LIMIT 2
+                """), {"username": username})).mappings().all()
+            if len(accounts) > 1 or (not accounts and not mobile):
+                raise HTTPException(409, "账号不可邀请或已加入组织")
+            invitee = accounts[0]["user_id"] if accounts else 0
+            if invitee and await self.member(conn, tenant, invitee):
                 raise HTTPException(409, "账号不可邀请或已加入组织")
             await conn.execute(text("""
                 INSERT INTO base_organization_invite
-                  (digest,tenant_id,app_id,invitee_id,issuer_id,expires_at)
-                VALUES (:digest,:tenant,:app,:invitee,:issuer,:expires)
+                  (digest,tenant_id,app_id,invitee_id,issuer_id,expires_at,invitee_mobile_digest)
+                VALUES (:digest,:tenant,:app,:invitee,:issuer,:expires,:mobile_digest)
             """), {"digest": _digest(code), "tenant": tenant, "app": app,
-                   "invitee": accounts[0]["user_id"], "issuer": issuer, "expires": expiry})
+                   "invitee": invitee, "issuer": issuer, "expires": expiry,
+                   "mobile_digest": _mobile_digest(code, mobile) if not invitee else None})
         return {"code": code, "expiresAt": expiry.isoformat() + "Z"}
 
-    async def invitation(self, conn, digest, app, user):
-        invite = await self.row(conn, "SELECT * FROM base_organization_invite WHERE digest=:digest", {"digest": digest})
-        if not invite or invite["app_id"] != app or invite["invitee_id"] != user:
-            raise HTTPException(404, "邀请无效或与你当前登录的账号不匹配")
+    async def invitation(self, conn, digest, code, app, user, *, lock=False):
+        locking = " FOR UPDATE" if lock and conn.dialect.name != "sqlite" else ""
+        invite = await self.row(
+            conn, "SELECT * FROM base_organization_invite WHERE digest=:digest" + locking, {"digest": digest}
+        )
+        mismatch = "邀请无效或与你当前登录的账号不匹配"
+        if not invite or invite["app_id"] != app:
+            raise HTTPException(404, mismatch)
+        if invite["invitee_id"] != user:
+            if invite["invitee_id"] != 0 or not invite["invitee_mobile_digest"]:
+                raise HTTPException(404, mismatch)
+            verified = await self.row(conn, """
+                SELECT u.mobile FROM base_user u
+                JOIN base_account a ON a.user_id=u.user_id AND a.account=u.mobile
+                WHERE u.user_id=:user AND u.status=1 AND u.close_time IS NULL
+                  AND a.account_type='mobile' AND a.status=1
+                LIMIT 1
+            """, {"user": user})
+            if not verified or not hmac.compare_digest(
+                invite["invitee_mobile_digest"], _mobile_digest(code, verified["mobile"])
+            ):
+                raise HTTPException(404, mismatch)
         if invite["accepted_at"] is None and datetime.fromisoformat(str(invite["expires_at"])) <= _time():
             raise HTTPException(410, "邀请已过期")
         return invite
@@ -133,12 +172,12 @@ class OrganizationMembership:
     async def answer(self, code, app, user, *, accept=False):
         digest = _digest(code)
         async with self.transaction() as conn:
-            invite = await self.invitation(conn, digest, app, user)
+            invite = await self.invitation(conn, digest, code, app, user)
             tenant = invite["tenant_id"]
             org = await self.organization(conn, tenant, app, lock=accept)
             if accept:
-                invite = await self.invitation(conn, digest, app, user)
-            current = await self.member(conn, tenant, user)
+                invite = await self.invitation(conn, digest, code, app, user, lock=True)
+            current = await self.member(conn, tenant, user, lock=accept)
             if invite["accepted_at"] is not None and not current:
                 raise HTTPException(410, "已退出或被移出，请使用新的邀请")
             if accept and invite["accepted_at"] is None:
@@ -156,8 +195,11 @@ class OrganizationMembership:
                         VALUES (:id,:user,:tenant,'enterprise-invite',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
                     """), params)
                     await self.role(conn, tenant, app, user, "iot_viewer")
-                await conn.execute(text("UPDATE base_organization_invite SET accepted_at=:now WHERE digest=:digest"),
-                                   {"now": _time(), "digest": digest})
+                await conn.execute(text("""
+                    UPDATE base_organization_invite
+                    SET accepted_at=:now, invitee_id=:user, invitee_mobile_digest=NULL
+                    WHERE digest=:digest
+                """), {"now": _time(), "user": user, "digest": digest})
             return {"organizationId": str(tenant), "organizationName": org["org_name"],
                     "joined": accept or bool(current)}
 
@@ -257,12 +299,17 @@ def build_organization_membership_router(engine, auth) -> APIRouter:
 
     @router.post("/{org}/invites")
     async def create(org: int, request: Request, body: dict):
-        app, caller, platform = manage(request, org)
+        app, caller, _ = manage(request, org)
         # The creator must be a member and still hold an organization role at acceptance.
         username = str(body.get("username") or "").strip()
-        if not username or len(username) > 128:
-            raise HTTPException(422, "请填写受邀账号")
-        return ok(await membership.invite(org, app, caller, username, platform))
+        mobile = str(body.get("mobile") or "").strip()
+        if (
+            bool(username) == bool(mobile)
+            or len(username) > 128
+            or (mobile and not re.fullmatch(r"1[0-9]{10}", mobile))
+        ):
+            raise HTTPException(422, "请填写受邀账号或有效手机号")
+        return ok(await membership.invite(org, app, caller, username=username, mobile=mobile))
 
     @router.get("/{org}/members")
     async def members(org: int, request: Request):

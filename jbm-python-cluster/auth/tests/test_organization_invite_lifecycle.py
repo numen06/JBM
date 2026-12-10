@@ -88,14 +88,15 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
         other, _ = await register("fixture_wrong_account")
         org, user = int(owner_info["tenantId"]), int(new_info["userId"])
         repo = auth_app.state.repository
-        path = Path(__file__).resolve().parents[2] / "center/migrations/versions/20261207_32_organization_invites.py"
-        spec = spec_from_file_location("organization_invite_migration", path)
-        migration = module_from_spec(spec)
-        spec.loader.exec_module(migration)
+        migrations = Path(__file__).resolve().parents[2] / "center/migrations/versions"
 
         def upgrade(conn):
             with Operations.context(MigrationContext.configure(conn)):
-                migration.upgrade()
+                for filename in ("20261207_32_organization_invites.py", "20261210_34_mobile_invites.py"):
+                    spec = spec_from_file_location(filename[:-3], migrations / filename)
+                    migration = module_from_spec(spec)
+                    spec.loader.exec_module(migration)
+                    migration.upgrade()
 
         async with repo.engine.begin() as conn:
             await conn.execute(text("UPDATE base_org SET org_type='enterprise',org_name='验证企业' WHERE id=:org"), {"org": org})
@@ -160,6 +161,35 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
                      "actorTenant": str(org), "tenant": str(org)},
                     home_session["Authorization"],
                 )
+
+            mobile = "10055550199"
+            not_registered = await http.post(f"{prefix}/{org}/invites", headers=owner_session,
+                                             json={"mobile": mobile})
+            assert not_registered.status_code == 200
+            mobile_code = not_registered.json()["result"]["code"]
+            assert (await http.post(f"{prefix}/preview", headers=session(other["access_token"]),
+                                    json={"code": mobile_code})).status_code == 404
+            assert (await http.post(f"{prefix}/accept", json={"code": mobile_code})).status_code == 401
+
+            async def verify_phone_code(phone, code):
+                return phone == mobile and code == "99999"
+
+            auth_app.state.auth_service.verify_phone_code = verify_phone_code
+            registered = await auth_http.post("/oauth2/token", data={
+                **credentials, "grant_type": "password", "loginType": "SMS",
+                "username": mobile, "password": "99999", "vcode": "9999",
+            })
+            assert registered.status_code == 200, registered.json()
+            mobile_session = session(registered.json()["access_token"])
+            preview = await http.post(f"{prefix}/preview", headers=mobile_session, json={"code": mobile_code})
+            assert preview.json()["result"]["joined"] is False
+            joined = await http.post(f"{prefix}/accept", headers=mobile_session, json={"code": mobile_code})
+            assert joined.json()["result"]["joined"] is True
+            assert await permissions(session(registered.json()["access_token"], org)) == [
+                "MENU_iot_app_resources", "iot.platform.read",
+            ]
+            assert (await http.post(f"{prefix}/accept", headers=session(other["access_token"]),
+                                    json={"code": mobile_code})).status_code == 404
 
             code = await invite()
             preview = await http.post(f"{prefix}/preview", headers=home_session, json={"code": code})
