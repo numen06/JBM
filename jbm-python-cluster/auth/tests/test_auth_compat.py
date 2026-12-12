@@ -1578,62 +1578,49 @@ def test_qrcode_confirm_returns_authorization_code(tmp_path: Path) -> None:
 
 
 def test_phone_code_is_sent_through_push_notification() -> None:
-    import asyncio
-
     requests: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(dict(request.url.params))
         return httpx.Response(200, json={"success": True, "result": {"Code": "OK", "pin": "123456"}})
 
-    async def run() -> bool:
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://push.test")
-        service = AuthService(
-            repository=None,  # type: ignore[arg-type]
-            cache=TokenCache(RedisClient({"enabled": False})),
-            config={"dev-bypass-enabled": True, "sms": {"push-base-url": "http://push.test"}},
-            http_client=client,
-        )
-        try:
-            return await service.send_phone_code("13585658904", "9999")
-        finally:
-            await client.aclose()
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            service = AuthService(
+                repository=None,  # type: ignore[arg-type]
+                cache=TokenCache(RedisClient({"enabled": False})),
+                config={"dev-bypass-enabled": True, "sms": {"push-base-url": "http://push.test"}},
+                http_client=client,
+            )
+            assert await service.send_phone_code("13800000000", "9999") is True
+            assert requests == [{"phoneNumber": "13800000000"}]
+            await service.cache.set_json("captcha:system:real5", {"code": "REAL5"}, 60)
+            assert await service.send_phone_code("13800000000", "REAL5") is True
+            assert requests == [{"phoneNumber": "13800000000"}] * 2
 
-    assert asyncio.run(run()) is True
-    assert requests[0]["phoneNumber"] == "13585658904"
-    assert set(requests[0]) == {"phoneNumber"}
+    asyncio.run(run())
 
 
-def test_phone_code_accepts_jaja7_dry_run_sms_delivery() -> None:
-    import asyncio
-
-    def handler(request: httpx.Request) -> httpx.Response:
+def test_ordinary_phone_code_rejects_sms_simulation() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
-            200,
-            json={
-                "success": True,
-                "result": {
-                    "Code": "OK",
-                    "Message": "jaja7 dry-run: SMS not sent",
-                    "pin": "99999",
-                },
-            },
+            200, json={"success": True, "result": {"Code": "OK", "provider": "dev", "pin": "99999"}}
         )
 
-    async def run() -> bool:
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://push.test")
-        service = AuthService(
-            repository=None,  # type: ignore[arg-type]
-            cache=TokenCache(RedisClient({"enabled": False})),
-            config={"dev-bypass-enabled": True, "sms": {"push-base-url": "http://push.test"}},
-            http_client=client,
-        )
-        try:
-            return await service.send_phone_code("13585658904", "9999")
-        finally:
-            await client.aclose()
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            service = AuthService(
+                repository=None,  # type: ignore[arg-type]
+                cache=TokenCache(RedisClient({"enabled": False})),
+                config={"dev-bypass-enabled": True, "sms": {"push-base-url": "http://push.test"}},
+                http_client=client,
+            )
+            await service.cache.set_json("captcha:system:real5", {"code": "REAL5"}, 60)
+            with pytest.raises(AuthError, match="当前平台未启用真实短信通道") as caught:
+                await service.send_phone_code("13800000000", "REAL5")
+            assert caught.value.code == 503
 
-    assert asyncio.run(run()) is True
+    asyncio.run(run())
 
 
 def test_dev_sms_bypass_still_validates_phone_number() -> None:
@@ -1684,7 +1671,8 @@ def test_phone_code_routes_send_and_check_through_push() -> None:
             http_client=client,
         )
         try:
-            assert await service.send_phone_code("13585658904", "9999") is True
+            await service.cache.set_json("captcha:system:real5", {"code": "REAL5"}, 60)
+            assert await service.send_phone_code("13585658904", "REAL5") is True
             assert await service.verify_phone_code("13585658904", "123456") is True
         finally:
             await client.aclose()

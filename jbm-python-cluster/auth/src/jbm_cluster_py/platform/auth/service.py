@@ -2073,6 +2073,8 @@ class AuthService:
             raise AuthError("非法手机号", 400)
         await self.verify_captcha(image_code)
         result = await self._send_sms_via_push(phone_value)
+        if result.get("provider") == "dev":
+            raise AuthError("当前平台未启用真实短信通道", 503)
         legacy_pin = str(result.get("pin") or "").strip()
         if legacy_pin:
             await self.cache.set_json(
@@ -2105,6 +2107,7 @@ class AuthService:
             "interval": self.sms_interval,
             "validTime": self.sms_valid_time,
             "debugBypass": self.dev_bypass_enabled,
+            "loginCaptchaRequired": self.login_captcha_required,
         }
 
     async def send_mobile_bind_code(self, token: str, mobile: str) -> bool:
