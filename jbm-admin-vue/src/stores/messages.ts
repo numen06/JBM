@@ -169,8 +169,12 @@ export const useMessageStore = defineStore('messages', () => {
   }
 
   function handleRealtimeMessage(message: IMessage) {
-    const payload = JSON.parse(message.body) as PushMessage
+    const payload = JSON.parse(message.body) as PushMessage & { kind?: string }
     lastRealtimeMessage.value = payload
+    if (payload.kind === 'inbox_read_changed') {
+      void refreshSummary()
+      return
+    }
     if (payload.testRunId) {
       const receivedAt = Date.now()
       ackPushTestMessage({

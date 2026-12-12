@@ -8,7 +8,7 @@ import re
 import secrets
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import text
 
 from jbm_cluster_py.common.result import ok
@@ -16,6 +16,7 @@ from .access import is_platform, tenant_id
 
 
 INVITED_ROLE = "iot_viewer"
+SINGLE_USE = "single"
 
 
 def _time() -> datetime:
@@ -121,6 +122,8 @@ class OrganizationMembership:
         return name if issuer and name not in (issuer["mobile"], issuer["email"]) else ""
 
     async def invite(self, tenant, app, issuer, *, username: str, mobile: str, mode="targeted"):
+        if mode != "targeted":
+            mode = SINGLE_USE
         code = secrets.token_urlsafe(32)
         expiry = _time() + timedelta(hours=24)
         async with self.transaction() as conn:
@@ -156,12 +159,41 @@ class OrganizationMembership:
                    "mode": mode})
             inviter = await self.inviter_name(conn, issuer)
         org_name = org["org_name"]
-        instructions = ("打开邀请，登录或注册飞鸽智控后提交申请，管理员通过后即可加入。"
-                        if mode == "approval" else "打开邀请，登录或注册飞鸽智控后确认加入。")
         return {"code": code, "expiresAt": expiry.isoformat() + "Z", "organizationName": org_name,
-                "inviterName": inviter, "joinMode": mode,
+                "inviterName": inviter, "joinMode": "direct" if mode == SINGLE_USE else mode,
                 "shareTitle": f"{inviter or '组织管理员'}邀请你加入「{org_name}」",
-                "shareInstructions": instructions}
+                "shareInstructions": "打开邀请，登录或注册飞鸽智控后确认加入。每份邀请仅限一人使用，加入后为普通成员。"}
+
+    async def public_preview(self, code: Any):
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", code):
+            raise HTTPException(404, "邀请链接无效")
+        async with self.engine.connect() as conn:
+            invite = await self.row(conn, """
+                SELECT tenant_id, app_id, issuer_id, expires_at, join_mode, accepted_at
+                FROM base_organization_invite WHERE digest=:digest
+            """, {"digest": _digest(code)})
+            if not invite:
+                raise HTTPException(404, "邀请链接无效")
+            expiry = datetime.fromisoformat(str(invite["expires_at"]))
+            if expiry <= _time():
+                raise HTTPException(410, "邀请已过期")
+            if invite["join_mode"] == "targeted":
+                # Only shareable invitations disclose organization information before login.
+                return None
+            if invite["join_mode"] != SINGLE_USE:
+                raise HTTPException(410, "旧邀请已停用，请联系管理员重新发送")
+            if invite["accepted_at"] is not None:
+                raise HTTPException(410, "此邀请已被使用，请联系管理员重新发送")
+            org = await self.organization(conn, invite["tenant_id"], invite["app_id"])
+            if not await self.admin(conn, org, invite["app_id"], invite["issuer_id"]):
+                raise HTTPException(410, "邀请人已失去组织管理权限")
+            return {
+                "organizationName": org["org_name"],
+                "inviterName": await self.inviter_name(conn, invite["issuer_id"]),
+                "invitedRole": INVITED_ROLE,
+                "expiresAt": expiry.isoformat() + "Z",
+                "joinMode": "direct",
+            }
 
     async def invitation(self, conn, digest, code, app, user, *, lock=False):
         locking = " FOR UPDATE" if lock and conn.dialect.name != "sqlite" else ""
@@ -171,8 +203,14 @@ class OrganizationMembership:
         mismatch = "邀请无效或与你当前登录的账号不匹配"
         if not invite or invite["app_id"] != app:
             raise HTTPException(404, mismatch)
-        if invite["join_mode"] != "targeted":
+        if invite["join_mode"] == SINGLE_USE:
+            if invite["accepted_at"] is not None and invite["invitee_id"] != user:
+                raise HTTPException(410, "此邀请已被使用，请联系管理员重新发送")
+            if invite["accepted_at"] is None and datetime.fromisoformat(str(invite["expires_at"])) <= _time():
+                raise HTTPException(410, "邀请已过期")
             return invite
+        if invite["join_mode"] != "targeted":
+            raise HTTPException(410, "旧邀请已停用，请联系管理员重新发送")
         if invite["invitee_id"] != user:
             if invite["invitee_id"] != 0 or not invite["invitee_mobile_digest"]:
                 raise HTTPException(404, mismatch)
@@ -203,39 +241,7 @@ class OrganizationMembership:
         """), params)
         await self.role(conn, tenant, app, user, INVITED_ROLE)
 
-    async def shared_status(self, conn, invite, app, user, current, *, accept, request_approval):
-        tenant = invite["tenant_id"]
-        mode = invite["join_mode"]
-        params = {"digest": invite["digest"], "tenant": tenant, "app": app, "user": user}
-        receipt = await self.row(conn, """
-            SELECT status FROM base_organization_join_request WHERE invite_digest=:digest AND user_id=:user
-        """, params)
-        if current:
-            return "approved"
-        if receipt:
-            if receipt["status"] == "approved":
-                raise HTTPException(410, "已退出或被移出，请使用新的邀请")
-            return receipt["status"]
-        if datetime.fromisoformat(str(invite["expires_at"])) <= _time():
-            raise HTTPException(410, "邀请已过期")
-        if not accept:
-            return "available"
-        if mode == "approval" and not request_approval:
-            raise HTTPException(409, "该邀请需要管理员审核，请在网页打开链接并提交申请")
-        approved = mode == "direct"
-        if approved:
-            await self.add_invited_member(conn, tenant, app, user)
-        status = "approved" if approved else "pending"
-        now = _time()
-        await conn.execute(text("""
-            INSERT INTO base_organization_join_request
-              (id,tenant_id,app_id,invite_digest,user_id,status,created_at,reviewed_at)
-            VALUES (:id,:tenant,:app,:digest,:user,:status,:now,:reviewed)
-        """), {**params, "id": secrets.randbits(62), "status": status, "now": now,
-               "reviewed": now if approved else None})
-        return status
-
-    async def answer(self, code, app, user, *, accept=False, request_approval=False):
+    async def answer(self, code, app, user, *, accept=False):
         digest = _digest(code)
         async with self.transaction() as conn:
             invite = await self.invitation(conn, digest, code, app, user)
@@ -248,21 +254,26 @@ class OrganizationMembership:
                 raise HTTPException(410, "已退出或被移出，请使用新的邀请")
             if invite["accepted_at"] is None and not await self.admin(conn, org, app, invite["issuer_id"]):
                 raise HTTPException(410, "邀请人已失去组织管理权限")
-            details = {}
-            joined = accept or bool(current)
-            if invite["join_mode"] != "targeted":
-                status = await self.shared_status(conn, invite, app, user, current, accept=accept,
-                                                  request_approval=request_approval)
-                joined = status == "approved"
-                details = {"joinMode": invite["join_mode"], "joinStatus": status}
-            elif accept and invite["accepted_at"] is None:
-                if not current:
-                    await self.add_invited_member(conn, tenant, app, user)
-                await conn.execute(text("""
+            shared = invite["join_mode"] == SINGLE_USE
+            if accept and invite["accepted_at"] is None and not (shared and current):
+                now = _time()
+                params = {"digest": digest, "tenant": tenant, "app": app, "user": user, "now": now}
+                claim = await conn.execute(text("""
                     UPDATE base_organization_invite
                     SET accepted_at=:now, invitee_id=:user, invitee_mobile_digest=NULL
-                    WHERE digest=:digest
-                """), {"now": _time(), "user": user, "digest": digest})
+                    WHERE digest=:digest AND accepted_at IS NULL
+                """), params)
+                if claim.rowcount != 1:
+                    raise HTTPException(410, "此邀请已被使用，请联系管理员重新发送")
+                if not current:
+                    await self.add_invited_member(conn, tenant, app, user)
+                    if shared:
+                        await conn.execute(text("""
+                            INSERT INTO base_organization_join_request
+                              (id,tenant_id,app_id,invite_digest,user_id,status,created_at,reviewed_at)
+                            VALUES (:id,:tenant,:app,:digest,:user,'approved',:now,:now)
+                        """), {**params, "id": secrets.randbits(62)})
+            joined = accept or bool(current)
             return {
                 "organizationId": str(tenant),
                 "organizationName": org["org_name"],
@@ -270,53 +281,20 @@ class OrganizationMembership:
                 "inviterName": await self.inviter_name(conn, invite["issuer_id"]),
                 "invitedRole": INVITED_ROLE,
                 "expiresAt": datetime.fromisoformat(str(invite["expires_at"])).isoformat() + "Z",
-                **details,
+                **({"joinMode": "direct", "joinStatus": "approved" if joined else "available"} if shared else {}),
             }
 
     async def pending_join_requests(self, tenant, app, caller):
         async with self.engine.connect() as conn:
             org = await self.organization(conn, tenant, app)
             await self.require_admin(conn, org, app, caller, False)
-            rows = (await conn.execute(text("""
-                SELECT q.id, u.user_name, u.nick_name, q.created_at
-                FROM base_organization_join_request q
-                JOIN base_user u ON u.user_id=q.user_id AND u.status=1 AND u.close_time IS NULL
-                WHERE q.tenant_id=:tenant AND q.app_id=:app AND q.status='pending'
-                ORDER BY q.created_at,q.id LIMIT 100
-            """), {"tenant": tenant, "app": app})).mappings().all()
-            return [{"id": str(row["id"]), "name": row["nick_name"], "username": row["user_name"],
-                     "createdAt": datetime.fromisoformat(str(row["created_at"])).isoformat() + "Z"} for row in rows]
+            return []
 
-    async def review_join_request(self, tenant, app, caller, request_id, decision):
-        async with self.transaction() as conn:
-            org = await self.organization(conn, tenant, app, lock=True)
+    async def review_join_request(self, tenant, app, caller):
+        async with self.engine.connect() as conn:
+            org = await self.organization(conn, tenant, app)
             await self.require_admin(conn, org, app, caller, False)
-            params = {"tenant": tenant, "app": app, "id": request_id}
-            receipt = await self.row(conn, """
-                SELECT q.user_id,q.status,i.issuer_id FROM base_organization_join_request q
-                JOIN base_organization_invite i ON i.digest=q.invite_digest AND i.join_mode='approval'
-                WHERE q.id=:id AND q.tenant_id=:tenant AND q.app_id=:app
-            """, params)
-            if not receipt:
-                raise HTTPException(404, "加入申请不存在")
-            if receipt["status"] == decision:
-                return
-            if receipt["status"] != "pending":
-                raise HTTPException(409, "该申请已处理")
-            if decision == "approved":
-                if not await self.admin(conn, org, app, receipt["issuer_id"]):
-                    raise HTTPException(410, "邀请人已失去组织管理权限")
-                user = receipt["user_id"]
-                if not await self.row(conn, """
-                    SELECT user_id FROM base_user WHERE user_id=:user AND status=1 AND close_time IS NULL
-                """, {"user": user}):
-                    raise HTTPException(410, "申请账号已停用")
-                if not await self.member(conn, tenant, user, lock=True):
-                    await self.add_invited_member(conn, tenant, app, user)
-            await conn.execute(text("""
-                UPDATE base_organization_join_request SET status=:status,reviewed_at=:now,reviewer_id=:caller
-                WHERE id=:id AND tenant_id=:tenant AND app_id=:app
-            """), {**params, "status": decision, "now": _time(), "caller": caller})
+        raise HTTPException(410, "组织邀请审核已停用，请发送新的单人邀请")
 
     async def personal_workspace(self, conn, user, app):
         personal = await self.row(conn, """
@@ -373,6 +351,7 @@ class OrganizationMembership:
             params = {"tenant": tenant, "user": user}
             await conn.execute(text("""
                 DELETE FROM base_organization_invite WHERE invitee_id=:user AND tenant_id=:tenant
+                  AND join_mode='targeted'
             """), params)
             await conn.execute(text("DELETE FROM base_role_user WHERE user_id=:user AND tenant_id=:tenant"), params)
             await conn.execute(text("DELETE FROM base_user_org WHERE user_id=:user AND org_id=:tenant"), params)
@@ -437,13 +416,9 @@ def build_organization_membership_router(engine, auth) -> APIRouter:
         return ok(await membership.pending_join_requests(org, app, caller))
 
     @router.post("/{org}/join-requests/{request_id}/decision")
-    async def review(org: int, request_id: int, request: Request, body: dict):
+    async def review(org: int, request_id: int, request: Request):
         app, caller, _ = manage(request, org)
-        decision = body.get("decision")
-        if decision not in ("approved", "rejected"):
-            raise HTTPException(422, "请选择通过或拒绝")
-        await membership.review_join_request(org, app, caller, request_id, decision)
-        return ok()
+        await membership.review_join_request(org, app, caller)
 
     @router.get("/{org}/members")
     async def members(org: int, request: Request):
@@ -453,14 +428,18 @@ def build_organization_membership_router(engine, auth) -> APIRouter:
     async def current(org: int, request: Request):
         return ok(await membership.current(org, *_caller(request)))
 
+    @router.post("/query-public-preview")
+    async def public_preview(response: Response, body: dict):
+        response.headers["Cache-Control"] = "no-store"
+        return ok(await membership.public_preview(body.get("code")))
+
     @router.post("/preview")
     async def preview(request: Request, body: dict):
         return ok(await membership.answer(body.get("code"), *_caller(request)))
 
     @router.post("/accept")
     async def accept(request: Request, body: dict):
-        return ok(await membership.answer(body.get("code"), *_caller(request), accept=True,
-                                          request_approval=body.get("requestApproval") is True))
+        return ok(await membership.answer(body.get("code"), *_caller(request), accept=True))
 
     @router.put("/{org}/members/{user}")
     async def update(org: int, user: int, request: Request, body: dict):

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import os
 import uuid
 from importlib.util import module_from_spec, spec_from_file_location
@@ -129,6 +130,8 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
 
         @center.middleware("http")
         async def authorize(request: Request, call_next):
+            if center_auth.is_public(request.url.path):
+                return await call_next(request)
             try:
                 request.state.identity = await center_auth.authenticate_request(request, "jbm-cluster-platform-center")
             except HTTPException as exc:
@@ -171,6 +174,11 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
             assert not_registered.status_code == 200
             mobile_code = not_registered.json()["result"]["code"]
             assert (await http.post(f"{prefix}/preview", json={"code": mobile_code})).status_code == 401
+            public_preview = f"{prefix}/query-public-preview"
+            targeted = await http.post(public_preview, json={"code": mobile_code})
+            assert targeted.status_code == 200 and targeted.json()["result"] is None
+            assert (await http.post(public_preview, json={"code": "not-an-invitation"})).status_code == 404
+            assert (await http.post(public_preview, json={"code": "a" * 43})).status_code == 404
             assert (await http.post(f"{prefix}/preview", headers=session(other["access_token"]),
                                     json={"code": mobile_code})).status_code == 404
             assert (await http.post(f"{prefix}/accept", json={"code": mobile_code})).status_code == 401
@@ -202,40 +210,49 @@ async def test_mobile_registration_invite_promotion_removal_and_logout(tmp_path)
             shared = f"{prefix}/{org}/invites"
             queue = f"{prefix}/{org}/join-requests"
             other_session = session(other["access_token"])
-            approval = await http.post(shared, headers=owner_session, json={"mode": "approval"})
-            assert approval.status_code == 200
-            payload = {"code": approval.json()["result"]["code"]}
-            preview = await http.post(f"{prefix}/preview", headers=other_session, json=payload)
-            assert preview.json()["result"]["joinMode"] == "approval"
-            assert preview.json()["result"]["joinStatus"] == "available"
-            assert (await http.post(f"{prefix}/accept", headers=other_session, json=payload)).status_code == 409
-            applications = await asyncio.gather(*(http.post(
-                f"{prefix}/accept", headers=other_session, json={**payload, "requestApproval": True}
-            ) for _ in range(2)))
-            assert all(response.json()["result"]["joinStatus"] == "pending" for response in applications)
-            assert (await http.get(queue, headers=other_session)).status_code == 403
-            assert (await auth_http.get("/oauth2/userinfo", headers=session(other["access_token"], org))).status_code == 403
-            requests = (await http.get(queue, headers=owner_session)).json()["result"]
-            assert len(requests) == 1
-            decision = f"{queue}/{requests[0]['id']}/decision"
-            assert (await http.post(decision, headers=other_session, json={"decision": "approved"})).status_code == 403
-            assert (await http.post(decision, headers=owner_session, json={"decision": "approved"})).status_code == 200
-            assert (await http.post(decision, headers=owner_session, json={"decision": "approved"})).status_code == 200
-            assert (await http.post(f"{prefix}/preview", headers=other_session, json=payload)).json()["result"]["joined"]
-            assert "iot.platform.read" in await permissions(session(other["access_token"], org))
-            assert (await http.get(queue, headers=owner_session)).json()["result"] == []
-
-            direct = await http.post(shared, headers=owner_session, json={"mode": "direct"})
-            assert direct.status_code == 200
-            direct_payload = {"code": direct.json()["result"]["code"]}
-            assert (await http.post(f"{prefix}/preview", json=direct_payload)).status_code == 401
+            created = await http.post(shared, headers=owner_session, json={"mode": "direct", "role": "iot_admin"})
+            assert created.status_code == 200
+            payload = {"code": created.json()["result"]["code"]}
+            visible = await http.post(public_preview, json=payload)
+            assert visible.status_code == 200 and visible.headers["cache-control"] == "no-store"
+            details = visible.json()["result"]
+            assert set(details) == {"organizationName", "inviterName", "invitedRole", "expiresAt", "joinMode"}
+            assert details["joinMode"] == "direct" and details["invitedRole"] == "iot_viewer"
+            assert details["organizationName"] == created.json()["result"]["organizationName"]
+            assert (await http.post(f"{prefix}/accept", json=payload)).status_code == 401
+            assert (await http.post(f"{prefix}/preview", json=payload)).status_code == 401
+            assert (await http.post(f"{prefix}/accept", headers=owner_session, json=payload)).json()["result"]["joined"]
             assert (await http.post(f"{prefix}/preview", headers=home_session,
-                                    json=direct_payload)).json()["result"]["joined"] is False
-            assert (await http.post(f"{prefix}/accept", headers=home_session,
-                                    json=direct_payload)).json()["result"]["joined"] is True
-            leave = await verified(org_session, "organization.leave", org)
+                                    json=payload)).json()["result"]["joined"] is False
+            racers = [other_session, home_session]
+            attempts = await asyncio.gather(*(http.post(f"{prefix}/accept", headers=headers, json=payload)
+                                               for headers in racers))
+            assert sorted(reply.status_code for reply in attempts) == [200, 410]
+            winner = next(index for index, reply in enumerate(attempts) if reply.status_code == 200)
+            winner_headers = {**racers[winner], "X-Actor-Tenant-Id": str(org)}
+            assert await permissions(winner_headers) == ["MENU_iot_app_resources", "iot.platform.read"]
+            assert (await http.post(f"{prefix}/accept", headers=racers[winner], json=payload)).json()["result"]["joined"]
+            assert (await http.post(f"{prefix}/preview", headers=racers[1-winner], json=payload)).status_code == 410
+            assert (await http.post(public_preview, json=payload)).status_code == 410
+            assert (await http.get(queue, headers=other_session)).status_code == 403
+            assert (await http.get(queue, headers=owner_session)).json()["result"] == []
+            assert (await http.post(f"{queue}/1/decision", headers=owner_session,
+                                    json={"decision": "approved"})).status_code == 410
+            leave = await verified(winner_headers, "organization.leave", org)
             assert (await http.delete(self_path, headers=leave)).status_code == 200
-            assert (await http.post(f"{prefix}/accept", headers=home_session, json=direct_payload)).status_code == 410
+            for headers in racers:
+                assert (await http.post(f"{prefix}/accept", headers=headers, json=payload)).status_code == 410
+
+            legacy = await http.post(shared, headers=owner_session, json={"mode": "approval"})
+            assert legacy.status_code == 200 and legacy.json()["result"]["joinMode"] == "direct"
+            legacy_code = legacy.json()["result"]["code"]
+            async with repo.engine.begin() as conn:
+                await conn.execute(text(
+                    "UPDATE base_organization_invite SET join_mode='approval' WHERE digest=:digest"
+                ), {"digest": hashlib.sha256(legacy_code.encode()).hexdigest()})
+            assert (await http.post(public_preview, json={"code": legacy_code})).status_code == 410
+            assert (await http.post(f"{prefix}/accept", headers=other_session,
+                                    json={"code": legacy_code})).status_code == 410
 
             code = await invite()
             preview = await http.post(f"{prefix}/preview", headers=home_session, json={"code": code})

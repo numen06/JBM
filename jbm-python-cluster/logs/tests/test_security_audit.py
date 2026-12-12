@@ -235,10 +235,11 @@ async def test_security_publisher_keeps_source_until_loki_receipt_without_resend
     from jbm_cluster_py.common.security_audit import OPERATION_ACK_PREFIX, audit_digest
     from jbm_cluster_py.common.security_audit_delivery import SecurityAuditPublisher
 
-    sender = SecurityAuditPublisher.__new__(SecurityAuditPublisher)
-    sender.enabled = True
-    sender.legacy = None
-    sender.directory = tmp_path / "persistent"
+    config = SimpleNamespace(service_name="auth", kafka={"enabled": True}, get={
+        "jbm.security-audit.enabled": True,
+        "jbm.security-audit.operation-spool-directory": str(tmp_path),
+    }.get)
+    sender = SecurityAuditPublisher(config, source="auth")
     sender.receipts = SimpleNamespace(client=SimpleNamespace(get=AsyncMock(return_value=None)))
     sender.kafka = SimpleNamespace(publish_json=AsyncMock(side_effect=ConnectionError("offline")))
     event = {**audit_event("auth", operation="LOGIN"), "category": "login"}
@@ -250,9 +251,7 @@ async def test_security_publisher_keeps_source_until_loki_receipt_without_resend
     sender.kafka.publish_json.side_effect = None
     await sender.flush()
 
-    restarted = SecurityAuditPublisher.__new__(SecurityAuditPublisher)
-    restarted.directory = sender.directory
-    restarted.legacy = None
+    restarted = SecurityAuditPublisher(config, source="auth")
     restarted.kafka = sender.kafka
     restarted.receipts = sender.receipts
     await restarted.flush()

@@ -19,9 +19,14 @@ def test_browser_passkey_registration_and_login(client):  # noqa: F811 - importe
             "node",
             "--input-type=module",
             "-e",
-            "import ts from 'typescript'; import fs from 'node:fs'; "
-            "console.log(ts.transpileModule(fs.readFileSync('src/lib/keyLogin.ts','utf8'),"
-            "{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ES2022}}).outputText)",
+            # Bundle the same npm dependencies as the admin app. Chromium cannot
+            # resolve bare imports in a single transpiled TypeScript file.
+            "import { build } from 'vite'; "
+            "const result = await build({configFile:false,logLevel:'silent',build:{"
+            "write:false,minify:false,target:'es2022',lib:{entry:'src/lib/keyLogin.ts',formats:['es']}}}); "
+            "const chunks = [result].flat().flatMap(r => r.output).filter(c => c.type === 'chunk'); "
+            "if (chunks.length !== 1) throw new Error('Expected a standalone key login module'); "
+            "process.stdout.write(chunks[0].code)",
         ],
         cwd=admin,
         check=True,

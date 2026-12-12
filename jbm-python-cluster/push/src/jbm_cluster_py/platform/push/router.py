@@ -89,12 +89,16 @@ def build_push_router(
     async def read_messages(
         request: Request, body: Optional[Dict[str, Any]] = Body(default=None)
     ) -> Dict[str, Any]:
-        await service.mark_read(_ids(body), parse_user_id(request.state.identity), True)
+        user = parse_user_id(request.state.identity)
+        await service.mark_read(_ids(body), user, True)
+        await service.broadcast({"recUserId": user, "kind": "inbox_read_changed"})
         return ok("标记已读成功", "标记已读成功")
 
     @router.post("/pushMessage/readAllCurr")
     async def read_all_curr(request: Request) -> Dict[str, Any]:
-        await service.mark_all_read(parse_user_id(request.state.identity))
+        user = parse_user_id(request.state.identity)
+        await service.mark_all_read(user)
+        await service.broadcast({"recUserId": user, "kind": "inbox_read_changed"})
         return ok("全部标记已读成功", "全部标记已读成功")
 
     @router.post("/pushMessage/unread")

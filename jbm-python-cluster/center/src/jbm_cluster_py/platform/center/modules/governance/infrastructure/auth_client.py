@@ -5,6 +5,8 @@ from typing import Any, Mapping
 
 logger = logging.getLogger(__name__)
 
+PUBLIC_INVITATION_PREVIEW = "/organization-memberships/query-public-preview"
+
 import httpx
 from fastapi import HTTPException, Request
 
@@ -24,6 +26,7 @@ class CenterAuthClient(UserInfoAuthClient):
                 "/security/authorize",
             ),
         )
+        self.public_paths = (*self.public_paths, PUBLIC_INVITATION_PREVIEW)
 
     async def validate_control_session(
         self, authorization: str, *, revision: tuple[str, int] | None = None,

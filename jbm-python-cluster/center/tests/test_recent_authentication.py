@@ -8,6 +8,7 @@ from jbm_cluster_py.platform.center.modules.governance.application.request_acces
 @pytest.mark.parametrize('service,method,path', [
     ('jbm-cluster-platform-center', 'PUT', '/user/123/password'),
     ('jbm-cluster-platform-center', 'POST', '/role/save'),
+    ('jbm-cluster-platform-center', 'PUT', '/organization-memberships/12/members/7'),
     ('iot-platform', 'POST', '/device/batchControl'),
 ])
 def test_sensitive_operation_requires_fresh_authentication_even_with_rotated_access(service, method, path):
@@ -23,3 +24,10 @@ def test_polling_reads_and_ordinary_control_do_not_require_repeated_login():
     old = {'userId': 7, 'authTime': 1}
     RequestAccessService.require_recent_authentication('jbm-cluster-platform-center', 'POST', '/user/pageList', old)
     RequestAccessService.require_recent_authentication('iot-platform', 'POST', '/air-conditioning/control', old)
+
+
+def test_organization_invite_creation_uses_the_active_session():
+    RequestAccessService.require_recent_authentication(
+        'jbm-cluster-platform-center', 'POST', '/organization-memberships/12/invites',
+        {'userId': 7, 'authTime': 1},
+    )

@@ -19,6 +19,7 @@ from jbm_cluster_py.common.config import AppConfig
 from jbm_cluster_py.common.errors import install_exception_handlers
 from jbm_cluster_py.common.logging import configure_logging
 from jbm_cluster_py.common.result import fail
+from jbm_cluster_py.integrations.kafka import KafkaClient
 from jbm_cluster_py.integrations.nacos import NacosRegistrar
 from jbm_cluster_py.integrations.nacos import NacosDiscoveryClient
 from jbm_cluster_py.integrations.telemetry import init_telemetry
@@ -35,6 +36,7 @@ from jbm_cluster_py.platform.center.modules.governance.infrastructure.repository
 )
 from jbm_cluster_py.platform.center.modules.governance.infrastructure.crud_store import CrudStore
 from jbm_cluster_py.platform.center.modules.governance.infrastructure.openapi_catalog import OpenApiCatalog
+from jbm_cluster_py.platform.center.modules.governance.application.organization_notices import OrganizationNoticePublisher
 from jbm_cluster_py.platform.center.feedback import build_feedback_router
 
 
@@ -44,6 +46,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     init_telemetry(app_config.telemetry)
     repository = SqlGovernanceRepository(app_config.database)
     nonce_redis = RedisClient(app_config.redis)
+    notice_kafka = KafkaClient(app_config.kafka)
+    notice_since = os.getenv("JBM_ORGANIZATION_NOTICE_SINCE")
     service = GovernanceService(repository, redis=nonce_redis)
     store = CrudStore(repository.engine)
     admin_policy = AdminAccessPolicy(app_config.get("jbm.admin-access", {}) or {})
@@ -80,9 +84,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 logging.getLogger(__name__).warning("Shared session reader unavailable: %s", type(exc).__name__)
         await discovery.start()
         await registrar.start()
+        publisher_task = None
         try:
+            if notice_since and notice_kafka.enabled:
+                publisher = OrganizationNoticePublisher(repository.engine, nonce_redis, notice_kafka, notice_since)
+                publisher_task = asyncio.create_task(publisher.run())
             yield
         finally:
+            if publisher_task:
+                publisher_task.cancel()
+                await asyncio.gather(publisher_task, return_exceptions=True)
+            await notice_kafka.stop()
             await registrar.stop()
             await discovery.stop()
             await repository.stop()

@@ -76,6 +76,28 @@ def test_websocket_headers_are_regenerated_without_losing_subprotocols() -> None
     assert websocket_subprotocols(headers) == ["v12.stomp", "v11.stomp"]
 
 
+def test_gateway_waits_for_oceanbase_initialization(monkeypatch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    repo = RouteRepository({}, [])
+    route = GatewayRoute(route_name="iot", path="/iot-platform/**", service_id="iot-platform", strip_prefix=1)
+    pending = OperationalError(None, None, Exception(8001, "Server is initializing"))
+    # Exercise the database exception handler as well as startup retry.
+    rows = [SimpleNamespace(_mapping={"route_name": "iot", "path": route.path,
+                                     "service_id": route.service_id, "strip_prefix": 1})]
+    connection = AsyncMock()
+    connection.__aenter__.return_value.execute.side_effect = [
+        pending, SimpleNamespace(fetchall=lambda: rows),
+    ]
+    repo._engine = SimpleNamespace(connect=lambda: connection)
+    delay = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    asyncio.run(repo.start())
+    delay.assert_awaited_once_with(1)
+    assert repo.loaded_from == "database"
+    assert repo.match("/iot-platform/devices/catalog") == route
+
+
 def test_route_repository_uses_fallback_when_database_disabled() -> None:
     repo = RouteRepository(
         {},

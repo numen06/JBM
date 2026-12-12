@@ -9,6 +9,7 @@ from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from jbm_cluster_py.integrations.database import configured_database_url
@@ -101,7 +102,17 @@ class RouteRepository:
         url = configured_database_url(self.database_config)
         if url:
             self._engine = create_async_engine(url, pool_pre_ping=True)
-        await self.reload()
+        delay = 1
+        while True:
+            try:
+                await self.reload()
+                return
+            except OperationalError:
+                # OceanBase can accept TCP before the tenant is ready. Load
+                # routes before deriving IP rules and registering the gateway.
+                logger.warning("Route database not ready, retrying in %ss", delay)
+                await asyncio.sleep(delay)
+                delay = min(10, delay * 2)
 
     async def stop(self) -> None:
         if self._engine is not None:
@@ -139,6 +150,8 @@ class RouteRepository:
                 result = await conn.execute(sql)
                 rows = [dict(row._mapping) for row in result.fetchall()]
         except Exception as exc:
+            if isinstance(exc, OperationalError) and exc.orig.args and exc.orig.args[0] in (8001, 2002, 2003, 2006, 2013):
+                raise
             logger.warning("Failed to load gateway_route; fallback routes will be used: %s", exc)
             return []
         return [_route_from_mapping(row) for row in rows if row.get("path")]

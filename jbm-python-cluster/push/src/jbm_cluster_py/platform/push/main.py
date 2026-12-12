@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from typing import Any, Mapping, Optional
 
@@ -12,6 +13,7 @@ from jbm_cluster_py.common.config import AppConfig
 from jbm_cluster_py.common.errors import install_exception_handlers
 from jbm_cluster_py.common.health import build_health_router
 from jbm_cluster_py.common.logging import configure_logging
+from jbm_cluster_py.integrations.kafka import KafkaClient
 from jbm_cluster_py.integrations.nacos import NacosDiscoveryClient, NacosRegistrar
 from jbm_cluster_py.integrations.rabbitmq import RabbitMQClient
 from jbm_cluster_py.integrations.redis import RedisClient
@@ -24,6 +26,7 @@ from jbm_cluster_py.platform.push.business_events import (
 )
 from jbm_cluster_py.platform.push.config_repository import PushConfigRepository
 from jbm_cluster_py.platform.push.push_message_repository import PushMessageRepository
+from jbm_cluster_py.platform.push.organization_notices import TOPIC, OrganizationNotices
 from jbm_cluster_py.platform.push.router import build_push_router
 from jbm_cluster_py.platform.push.service import PushService
 from jbm_cluster_py.platform.push.worker import PushWorker
@@ -85,6 +88,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         ),
     )
     event_redis = RedisClient(app_config.redis)
+    notice_kafka = KafkaClient(app_config.kafka)
+    notice_enabled = os.getenv("JBM_ORGANIZATION_NOTICE_SINCE") and message_repository is not None
     shared_session = app_config.get("jbm.shared-session", {}) or {}
     if not auth.configure_shared_reader(shared_session):
         auth.configure_shared_session(event_redis, shared_session, repository.engine)
@@ -125,8 +130,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         else:
             await business_event_service.start()
         try:
+            if notice_enabled:
+                notices = OrganizationNotices(push_service, message_repository)
+                await notice_kafka.consume_json(TOPIC, "jbm-push-organization-notices", notices.handle)
             yield
         finally:
+            await notice_kafka.stop()
             await business_event_service.stop()
             if config_repository is not None:
                 await config_repository.stop()

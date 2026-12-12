@@ -316,7 +316,8 @@ class RequestAccessService:
         sensitive = bool(
             ("center" in service and re.search(r"/(user|baseUser|account|baseAccount|role|baseRole|authority|baseAuthority|grant|delegations|baseTenantApp)(/|$)", path))
             or ("center" in service and method in {"POST", "PUT", "PATCH"}
-                and re.match(r"/organization-memberships/\d+/(invites|members|join-requests)(/|$)", path))
+                and re.match(r"/organization-memberships/\d+/(invites|members)(/|$)", path)
+                and not (method == "POST" and re.fullmatch(r"/organization-memberships/\d+/invites/?", path)))
             or re.search(r"/(batch[^/]*|bulk[^/]*)(/|$)", path, re.I)
             or re.search(r"/air-conditioning/automation/(scenes|policies)/[^/]+/(execute|run)$", path)
         )

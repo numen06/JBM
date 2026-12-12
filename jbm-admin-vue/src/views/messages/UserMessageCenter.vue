@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { CheckCheck, Mail, RefreshCw, Search, Trash2 } from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { Bell, CheckCheck, ChevronRight, Mail, RefreshCw, Search, Trash2 } from 'lucide-vue-next'
 import PageHeader from '@/components/PageHeader.vue'
 import MessageToolbar from '@/components/MessageToolbar.vue'
-import Table from '@/components/ui/Table.vue'
 import DataTableShell from '@/components/DataTableShell.vue'
 import PaginationBar from '@/components/PaginationBar.vue'
 import Button from '@/components/ui/Button.vue'
@@ -13,7 +12,7 @@ import Select from '@/components/ui/Select.vue'
 import Dialog from '@/components/ui/Dialog.vue'
 import { usePagedList } from '@/composables/usePagedList'
 import { useFeedback } from '@/composables/useFeedback'
-import { listCurrentMessages } from '@/api/messages'
+import { getUnreadMessageCount, listCurrentMessages } from '@/api/messages'
 import type { PushMessage } from '@/api/types'
 import { useMessageStore } from '@/stores/messages'
 
@@ -37,6 +36,31 @@ const { items, total, page, loading, error, load, pageSize } = usePagedList<Push
     }),
   12,
 )
+
+function refreshVisibleMessages() {
+  if (!loading.value && !selectionMode.value) {
+    return load(page.value, pageSize.value, { silent: true })
+  }
+}
+watch(() => messageStore.lastRealtimeMessage, () => { void refreshVisibleMessages() })
+
+let syncTimer: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  syncTimer = setInterval(async () => {
+    if (document.hidden || loading.value) return
+    try {
+      const unread = await getUnreadMessageCount()
+      if (syncTimer === undefined || unread === messageStore.unreadCount) return
+      await Promise.all([refreshVisibleMessages(), messageStore.refreshSummary()])
+    } catch {
+      // Keep the current page and unread indicator while the connection recovers.
+    }
+  }, 10000)
+})
+onUnmounted(() => {
+  clearInterval(syncTimer)
+  syncTimer = undefined
+})
 
 const selectedList = computed(() => [...selectedIds.value])
 const allChecked = computed(() => {
@@ -73,15 +97,8 @@ function formatTime(value?: string) {
   return date.toLocaleString()
 }
 
-function formatShortTime(value?: string) {
-  if (!value) return '-'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  const now = new Date()
-  if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-  }
-  return date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
+function messageTime(value?: string) {
+  return value?.replace('T', ' ').replace(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}).*$/, '$1') || ''
 }
 
 function toggleSelectionMode() {
@@ -180,7 +197,7 @@ async function deleteSelected() {
 
 <template>
   <div class="user-message-center">
-    <PageHeader title="消息中心" description="查看我的站内消息和未读通知。" />
+    <PageHeader title="消息中心" />
 
     <MessageToolbar @search="search">
       <template #search>
@@ -216,67 +233,34 @@ async function deleteSelected() {
       <Button variant="ghost" size="sm" :disabled="!items.length || loading" @click="toggleSelectionMode">{{ selectionMode ? '完成管理' : '批量管理' }}</Button>
     </div>
     <DataTableShell :loading="loading" :error="error" :empty="!items.length" empty-text="暂无符合条件的消息">
-      <div class="message-mobile-list" aria-label="消息列表">
-        <button v-if="selectionMode" type="button" class="text-sm text-primary" @click="toggleAll">{{ allChecked ? '取消全选' : '全选本页' }}</button>
-        <div class="grid gap-3">
-          <article
-            v-for="message in items"
-            :key="message.msgId"
-            class="rounded-2xl border bg-card p-4 shadow-sm md:p-5"
-            :class="!message.readFlag && 'border-primary/30 bg-primary/5'"
-          >
-            <div class="flex items-start gap-3">
-              <input
-                v-if="selectionMode"
-                type="checkbox"
-                class="mt-3 h-4 w-4 shrink-0"
-                :aria-label="`选择消息：${message.title || '无标题'}`"
-                :checked="!!message.msgId && selectedIds.has(message.msgId)"
-                @change="toggleRow(message)"
-              />
-              <button type="button" class="min-w-0 flex-1 text-left" @click="openMessage(message)">
-                <span class="flex items-center justify-between gap-2">
-                  <span class="flex min-w-0 items-center gap-2">
-                    <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
-                      <Mail class="h-4 w-4" />
-                    </span>
-                    <span class="truncate text-xs text-muted-foreground">{{ sourceLabel(message) }}</span>
-                  </span>
-                  <span class="shrink-0 text-xs text-muted-foreground">{{ formatShortTime(message.createTime) }}</span>
-                </span>
-                <span class="mt-2 flex items-center gap-2">
-                  <span v-if="!message.readFlag" class="h-2 w-2 shrink-0 rounded-full bg-primary" aria-label="未读" />
-                  <span class="min-w-0 truncate text-sm" :class="message.readFlag ? 'text-foreground/80' : 'font-semibold text-foreground'">{{ message.title || '无标题' }}</span>
-                </span>
-                <span class="mt-1 block line-clamp-2 text-sm leading-5 text-muted-foreground">{{ messagePreview(message) }}</span>
-                <span class="mt-3 inline-flex items-center gap-2 text-xs text-muted-foreground">
-                  <Badge :variant="typeVariant(message.type)">{{ typeLabel(message.type) }}</Badge>
-                  <span>{{ message.readFlag ? '已读' : '未读' }}</span>
-                </span>
-              </button>
-            </div>
-          </article>
-        </div>
-      </div>
-      <div class="message-desktop-list">
-        <Table class="table-fixed w-full" aria-label="消息列表">
-          <thead><tr class="border-b bg-muted/50">
-            <th v-if="selectionMode" class="h-10 w-12 px-4 text-left"><input type="checkbox" aria-label="全选本页消息" :checked="allChecked" @change="toggleAll" /></th>
-            <th class="h-10 w-24 px-4 text-left font-medium">状态</th>
-            <th class="h-10 px-4 text-left font-medium">消息</th>
-            <th class="h-10 w-28 px-4 text-left font-medium">来源</th>
-            <th class="h-10 w-24 px-4 text-left font-medium">类型</th>
-            <th class="h-10 w-44 px-4 text-left font-medium">时间</th>
-          </tr></thead>
-          <tbody><tr v-for="message in items" :key="message.msgId" class="border-b align-top transition-colors hover:bg-muted/30" :class="!message.readFlag && 'bg-primary/5'">
-            <td v-if="selectionMode" class="p-4"><input type="checkbox" :aria-label="`选择消息：${message.title || '无标题'}`" :checked="!!message.msgId && selectedIds.has(message.msgId)" @change="toggleRow(message)" /></td>
-            <td class="p-4"><Badge :variant="message.readFlag ? 'outline' : 'default'">{{ message.readFlag ? '已读' : '未读' }}</Badge></td>
-            <td class="p-4"><button type="button" class="block w-full min-w-0 text-left" @click="openMessage(message)"><span class="block truncate text-sm" :class="!message.readFlag && 'font-semibold'">{{ message.title || '无标题' }}</span><span class="mt-1 block truncate text-sm text-muted-foreground">{{ messagePreview(message) }}</span></button></td>
-            <td class="p-4 text-sm text-muted-foreground">{{ sourceLabel(message) }}</td>
-            <td class="p-4"><Badge :variant="typeVariant(message.type)">{{ typeLabel(message.type) }}</Badge></td>
-            <td class="p-4 text-sm text-muted-foreground">{{ formatTime(message.createTime) }}</td>
-          </tr></tbody>
-        </Table>
+      <div class="message-cards" aria-label="消息列表">
+        <button v-if="selectionMode" type="button" class="justify-self-start text-sm text-primary" @click="toggleAll">{{ allChecked ? '取消全选' : '全选本页' }}</button>
+        <article
+          v-for="message in items"
+          :key="message.msgId"
+          class="message-card flex items-center gap-3 rounded-lg border border-border bg-card"
+          :class="{ 'message-card-unread': !message.readFlag }"
+        >
+          <input
+            v-if="selectionMode" type="checkbox" class="ml-4 h-4 w-4 shrink-0"
+            :aria-label="`选择消息：${message.title || '无标题'}`"
+            :checked="!!message.msgId && selectedIds.has(message.msgId)" @change="toggleRow(message)"
+          />
+          <button type="button" class="flex min-w-0 flex-1 items-start gap-3 p-4 text-left" @click="openMessage(message)">
+            <span class="message-icon mt-0.5 grid shrink-0 place-items-center rounded-full" aria-hidden="true">
+              <Bell class="h-4 w-4" />
+            </span>
+            <span class="min-w-0 flex-1">
+              <span class="flex items-center gap-2">
+                <span class="line-clamp-2 break-all text-sm font-semibold">{{ message.title || '无标题' }}</span>
+                <span v-if="!message.readFlag" class="message-dot shrink-0 rounded-full" role="img" aria-label="未读" />
+              </span>
+              <span class="mt-1 line-clamp-2 break-all text-sm text-muted-foreground">{{ messagePreview(message) }}</span>
+              <time v-if="message.createTime" class="mt-2 block text-xs tabular-nums text-muted-foreground">{{ messageTime(message.createTime) }}</time>
+            </span>
+            <ChevronRight class="my-auto h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          </button>
+        </article>
       </div>
       <PaginationBar :page="page" :total="total" :page-size="pageSize" @change="load" />
     </DataTableShell>
@@ -296,8 +280,11 @@ async function deleteSelected() {
 </template>
 
 <style scoped>
-.user-message-center{min-width:0;container-type:inline-size}
-.message-list-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 8px;font-size:13px;color:var(--color-muted-foreground)}
-.message-mobile-list{display:none}.message-desktop-list{min-width:0}
-@container(max-width:759px){.message-desktop-list{display:none}.message-mobile-list{display:grid;gap:12px;padding:12px}.message-mobile-list>button{justify-self:start}}
+.message-list-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; font-size: 13px; color: var(--color-muted-foreground); }
+.message-cards { display: grid; gap: 10px; padding: 12px; }
+.message-card-unread { border-color: color-mix(in srgb, var(--color-primary) 32%, var(--color-border)); }
+.message-card:hover { border-color: var(--color-primary); }
+.message-icon { width: 32px; height: 32px; background: var(--color-muted); color: var(--color-muted-foreground); }
+.message-card-unread .message-icon { color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 10%, transparent); }
+.message-dot { width: 8px; height: 8px; background: #ed4960; }
 </style>

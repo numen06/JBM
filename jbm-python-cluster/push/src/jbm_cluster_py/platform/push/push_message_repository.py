@@ -146,6 +146,12 @@ class PushMessageRepository:
     def enabled(self) -> bool:
         return self.engine is not None
 
+    async def has_message(self, msg_id: str) -> bool:
+        async with self.engine.connect() as conn:
+            return bool(await conn.scalar(text(
+                f"SELECT 1 FROM {ITEM_TABLE} WHERE msg_id=:msg_id"
+            ), {"msg_id": msg_id}))
+
     async def save_message(self, message: Mapping[str, Any]) -> Dict[str, Any]:
         now = now_text()
         row = dict(message)
