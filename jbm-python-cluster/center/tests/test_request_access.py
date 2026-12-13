@@ -343,9 +343,10 @@ async def test_http_headers_use_signature_guard_before_business_handler(signed_s
 
 
 @pytest.mark.asyncio
-async def test_mobile_building_reads_are_bound_to_the_request_not_the_session():
+@pytest.mark.parametrize("console", ["MENU_iot_app_console", "MENU_iot_console"])
+async def test_mobile_building_reads_are_bound_to_the_request_not_the_session(console):
     identity = {"userId": 7, "tenantId": 88, "permissions": [
-        "MENU_iot_app_console", "ACTION_iot.platform.read",
+        console, "ACTION_iot.platform.read",
     ]}
     service = RequestAccessService(None, None, SimpleNamespace(authenticate=AsyncMock(return_value=identity)))
     service.api = AsyncMock(return_value=None)

@@ -24,6 +24,10 @@ from sqlalchemy import text
 from jbm_cluster_py.common.api_access import (
     authorize_api,
     is_platform,
+    iot_rule,
+    BUILDING_FAMILIES,
+    BUILDING_READ_DEPENDENCIES,
+    menu_codes,
     metadata_path,
     normalized_path,
     permission_codes,
@@ -42,11 +46,11 @@ PROJECT_PROOF_PREFIX = "jbm-project-scope."
 # Only the project views consumed by the IoT clients. Keep catalog policy,
 # project membership and write permissions independent of this read grant.
 _IOT_BUILDING_READS = {
-    "/api/v1/building/master-data/structures": {"MENU_iot_app_resources", "MENU_iot_app_console"},
-    "/api/v1/building/master-data/device-bindings": {"MENU_iot_app_resources", "MENU_iot_app_console"},
-    "/api/v1/building/master-data/projects": {"MENU_iot_app_resources", "MENU_iot_app_console"},
-    "/api/v1/building/operations/weather": {"MENU_iot_app_console"},
-    "/api/v1/building/operations/summary": {"MENU_iot_app_console"},
+    "/api/v1/building/master-data/structures": ("iot_resources", "iot_console"),
+    "/api/v1/building/master-data/device-bindings": ("iot_resources", "iot_console"),
+    "/api/v1/building/master-data/projects": ("iot_resources", "iot_console"),
+    "/api/v1/building/operations/weather": ("iot_console",),
+    "/api/v1/building/operations/summary": ("iot_console",),
 }
 
 
@@ -55,7 +59,13 @@ def _iot_project_read(body, identity, path):
     if not menus or not identity.get("userId") or is_platform(identity):
         return None
     codes = permission_codes(identity)
-    if not (menus & codes and "iot.platform.read" in codes):
+    if not all(group & codes for group in iot_rule(path, menus).read):
+        return None
+    # Preserve the full Web view if the actor already has its own building grant.
+    family = path.removeprefix("/api/v1/building/")
+    if family.startswith("operations/"):
+        family = "operations"
+    if codes & menu_codes(*BUILDING_FAMILIES[family], *BUILDING_READ_DEPENDENCIES.get(family, ())):
         return None
     tenant = str(body.get("tenant") or "")
     if not tenant.isdecimal() or tenant != str(identity.get("tenantId")) or identity.get("delegationId"):
