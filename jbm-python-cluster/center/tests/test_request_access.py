@@ -340,3 +340,39 @@ async def test_http_headers_use_signature_guard_before_business_handler(signed_s
             assert (
                 await client.get("/devices/123", headers={"Authorization": "Bearer existing"})
             ).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_mobile_building_reads_are_bound_to_the_request_not_the_session():
+    identity = {"userId": 7, "tenantId": 88, "permissions": [
+        "MENU_iot_app_console", "ACTION_iot.platform.read",
+    ]}
+    service = RequestAccessService(None, None, SimpleNamespace(authenticate=AsyncMock(return_value=identity)))
+    service.api = AsyncMock(return_value=None)
+    root = "/api/v1/building/"
+    body = {"service": "smart-building-app", "method": "GET", "tenant": "88",
+            "project": "42", "query": "projectId=42", "path": root + "master-data/projects"}
+    for endpoint in ("master-data/projects", "master-data/device-bindings", "master-data/structures",
+                     "operations/weather", "operations/summary"):
+        query = "projectId=42" + ("&includeCost=false" if endpoint.endswith("summary") else "")
+        result = await service.check(dict(body, path=root + endpoint, query=query), "Bearer test")
+        assert result["allowed"] and result["identity"]["iotReadProject"] == "42"
+        assert "iotReadProject" not in identity
+    for change in ({"tenant": "89"}, {"project": "41"}, {"query": ""},
+                   {"query": "projectId=42&projectId=42"}, {"query": "projectId=42&project_id=13"},
+                   {"method": "POST"}, {"method": "DELETE"}, {"path": root + "master-data/projects/42"},
+                   {"path": root + "operations/summary"}, {"path": root + "operations/trends"},
+                   {"path": root + "operations/summary", "query": "projectId=42&includeCost=true"}):
+        with pytest.raises(HTTPException) as denied:
+            await service.check({**body, **change}, "Bearer test")
+        assert denied.value.status_code == 403
+    service.api.return_value = {"api_id": 3, "status": 0}
+    with pytest.raises(HTTPException, match="接口已停用"):
+        await service.check(body, "Bearer test")
+    service.api.return_value = None
+    for change in ({"userId": None}, {"permissions": ["MENU_iot_app_console"]},
+                   {"permissions": ["iot.platform.read"]}, {"delegationId": "123"}):
+        service.auth.authenticate.return_value = {**identity, **change}
+        with pytest.raises(HTTPException) as denied:
+            await service.check(body, "Bearer test")
+        assert denied.value.status_code == 403

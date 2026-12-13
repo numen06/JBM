@@ -39,6 +39,38 @@ logger = logging.getLogger(__name__)
 PROJECT_SCOPE_PATH = "/api/v1/building/project-scope"
 PROJECT_PROOF_PREFIX = "jbm-project-scope."
 
+# Only the project views consumed by the IoT clients. Keep catalog policy,
+# project membership and write permissions independent of this read grant.
+_IOT_BUILDING_READS = {
+    "/api/v1/building/master-data/structures": {"MENU_iot_app_resources", "MENU_iot_app_console"},
+    "/api/v1/building/master-data/device-bindings": {"MENU_iot_app_resources", "MENU_iot_app_console"},
+    "/api/v1/building/master-data/projects": {"MENU_iot_app_resources", "MENU_iot_app_console"},
+    "/api/v1/building/operations/weather": {"MENU_iot_app_console"},
+    "/api/v1/building/operations/summary": {"MENU_iot_app_console"},
+}
+
+
+def _iot_project_read(body, identity, path):
+    menus = _IOT_BUILDING_READS.get(path)
+    if not menus or not identity.get("userId") or is_platform(identity):
+        return None
+    codes = permission_codes(identity)
+    if not (menus & codes and "iot.platform.read" in codes):
+        return None
+    tenant = str(body.get("tenant") or "")
+    if not tenant.isdecimal() or tenant != str(identity.get("tenantId")) or identity.get("delegationId"):
+        return None
+    project = str(body.get("project") or "")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", project):
+        return None
+    query = parse_qs(str(body.get("query") or ""), keep_blank_values=True)
+    if query.get("projectId") != [project] or "project_id" in query:
+        return None
+    if path.endswith("/summary") and query.get("includeCost") != ["false"]:
+        return None
+    return project
+
+
 class RequestAccessService:
     def __init__(self, repository: Any, redis: Any, auth: Any):
         self.repository, self.redis, self.auth = repository, redis, auth
@@ -233,7 +265,13 @@ class RequestAccessService:
                     if not set(authorities.scalars()) & permission_codes(identity):
                         raise HTTPException(403, "未获准调用此API")
         elif not organization_project_read:
-            authorize_api(service, method, path, identity)
+            project = (_iot_project_read(body, identity, path)
+                       if service == "smart-building-app" and method == "GET" else None)
+            if project is None:
+                authorize_api(service, method, path, identity)
+            else:
+                # Request-local only. Never put the selected project into shared identity.
+                identity = {**identity, "iotReadProject": project}
         if actor_tenant and service == "iot-platform":
             await self.require_scoped_feature(identity, path, str(body.get("tenant") or actor_tenant))
         result = {"allowed": True, "identity": identity}
