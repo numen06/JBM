@@ -245,12 +245,19 @@ class RequestAccessService:
                 organization_project_read = "iot.platform.read" in permission_codes(identity)
         require_api_boundary(service, path, identity)
         self.require_recent_authentication(service, method, path, identity)
+        # The building dashboard also has a registered cost-bearing Web API.
+        # The separate IoT projection only admits an explicit cost-free GET.
+        view = None
+        if (service == "smart-building-app" and method == "GET"
+                and (api is None or path == "/api/v1/building/operations/summary")):
+            view = _iot_project_read(body, identity, path)
         if api is not None:
             if api.get("status") != 1:
                 raise HTTPException(403, "接口已停用")
             policy_grants_access = (
                 is_platform(identity)
                 or organization_project_read
+                or view is not None
                 or tenant_administration_api(service, method, path, identity)
                 or tenant_audit_api(service, method, path, identity)
             )
@@ -274,14 +281,11 @@ class RequestAccessService:
                     )
                     if not set(authorities.scalars()) & permission_codes(identity):
                         raise HTTPException(403, "未获准调用此API")
-        elif not organization_project_read:
-            project = (_iot_project_read(body, identity, path)
-                       if service == "smart-building-app" and method == "GET" else None)
-            if project is None:
-                authorize_api(service, method, path, identity)
-            else:
-                # Request-local only. Never put the selected project into shared identity.
-                identity = {**identity, "iotReadProject": project}
+        elif not organization_project_read and view is None:
+            authorize_api(service, method, path, identity)
+        if view is not None:
+            # Request-local only. Never put the selected project into shared identity.
+            identity = {**identity, "iotReadProject": view}
         if actor_tenant and service == "iot-platform":
             await self.require_scoped_feature(identity, path, str(body.get("tenant") or actor_tenant))
         result = {"allowed": True, "identity": identity}

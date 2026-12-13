@@ -367,7 +367,12 @@ async def test_mobile_building_reads_are_bound_to_the_request_not_the_session(co
         with pytest.raises(HTTPException) as denied:
             await service.check({**body, **change}, "Bearer test")
         assert denied.value.status_code == 403
+    summary = dict(body, path=root + "operations/summary", query="includeCost=false&projectId=42")
+    service.api.return_value = {"api_id": 3, "status": 1}
+    assert (await service.check(summary, "Bearer test"))["identity"]["iotReadProject"] == "42"
     service.api.return_value = {"api_id": 3, "status": 0}
+    with pytest.raises(HTTPException, match="接口已停用"):
+        await service.check(summary, "Bearer test")
     with pytest.raises(HTTPException, match="接口已停用"):
         await service.check(body, "Bearer test")
     service.api.return_value = None
