@@ -58,7 +58,8 @@ async def test_shared_session_and_identity_follow_token_and_scheduled_permission
 
 
 @pytest.mark.asyncio
-async def test_user_profile_is_shared_across_independent_terminal_sessions(monkeypatch, tmp_path):
+@pytest.mark.parametrize("user_id", [7, 0])
+async def test_user_profile_is_shared_across_independent_terminal_sessions(monkeypatch, tmp_path, user_id):
     redis_url = os.getenv("JBM_AUTH_TEST_REDIS_URL")
     if not redis_url:
         pytest.skip("Requires an isolated Redis")
@@ -73,12 +74,12 @@ async def test_user_profile_is_shared_across_independent_terminal_sessions(monke
             await conn.execute(text("CREATE TABLE IF NOT EXISTS base_authority_action (expire_time DATETIME)"))
             await conn.execute(text("""
                 INSERT INTO base_user (user_id, user_name, user_type, company_id, status, real_name, nick_name)
-                VALUES (7, 'alice', 'normal', 10, 1, 'Alice', 'Before')
-            """))
+                VALUES (:uid, 'alice', 'normal', 10, 1, 'Alice', 'Before')
+            """), {'uid': user_id})
             await conn.execute(text("""
                 INSERT INTO base_account (account_id, user_id, account, account_type, status, domain)
-                VALUES (1, 7, 'alice', 'username', 1, '@admin.com')
-            """))
+                VALUES (1, :uid, 'alice', 'username', 1, '@admin.com')
+            """), {'uid': user_id})
             await conn.execute(text("""
                 CREATE TRIGGER profile_update AFTER UPDATE ON base_user FOR EACH ROW BEGIN
                     UPDATE base_control_policy_revision SET revision=revision+1 WHERE id=1;
@@ -89,7 +90,7 @@ async def test_user_profile_is_shared_across_independent_terminal_sessions(monke
         repo.engine = engine
         repo.identity_reads = database.identity_reads
         repo.find_session_identity = database.find_session_identity
-        repo.user = await database.find_user(7)
+        repo.user = await database.find_user(user_id)
         repo.account = await database.find_account("alice", "username", "@admin.com")
         async with backends(redis_url) as (writer_cache, reader_cache):
             auth = service(writer_cache, repo)
@@ -111,7 +112,7 @@ async def test_user_profile_is_shared_across_independent_terminal_sessions(monke
                 assert (identity["nickname"], identity["clientId"]) == ("Before", "test-" + terminal)
             sdk._authenticate_authority.assert_not_awaited()
 
-            profile_keys = [key async for key in reader.redis.client.scan_iter(reader_cache.prefix + ":shared_user_profile:v1:7:*")]
+            profile_keys = [key async for key in reader.redis.client.scan_iter(reader_cache.prefix + f":shared_user_profile:v1:{user_id}:*")]
             assert len(profile_keys) == 1
             assert await reader.redis.client.ttl(profile_keys[0]) > 23 * 3600
             identities = [
@@ -122,13 +123,13 @@ async def test_user_profile_is_shared_across_independent_terminal_sessions(monke
             assert len({snapshot["authorizationRevision"] for snapshot in identities}) == 1
             moved = set(USER_PROFILE_FIELDS) | set(USER_AUTHORIZATION_FIELDS)
             assert all(moved.isdisjoint(snapshot["identity"]) for snapshot in identities)
-            grants = [key async for key in reader.redis.client.scan_iter(reader_cache.prefix + ":shared_user_authorization:v1:7:*")]
+            grants = [key async for key in reader.redis.client.scan_iter(reader_cache.prefix + f":shared_user_authorization:v1:{user_id}:*")]
             assert len(grants) == 1
 
             # A profile edit fences both existing proofs. The unchanged JWTs
             # each rebuild authorization and share the newly read profile.
             async with engine.begin() as conn:
-                await conn.execute(text("UPDATE base_user SET nick_name='After' WHERE user_id=7"))
+                await conn.execute(text("UPDATE base_user SET nick_name='After' WHERE user_id=:uid"), {"uid": user_id})
             repo.user_authorities = AsyncMock(return_value=["READ", "OPERATE"])
             for token in tokens.values():
                 assert auth.signer.verify(token)["nickname"] == "Before"

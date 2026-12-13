@@ -1532,7 +1532,7 @@ class AuthService:
         state, policy = await self._require_token_session(token, claims)
         session_at = time.perf_counter()
         revision = grant_deadline = None
-        if policy and claims.get("user_id") and self._shared_session_backend_available():
+        if policy and claims.get("user_id") is not None and self._shared_session_backend_available():
             started = int(time.time())
             try:
                 async with asyncio.timeout(0.20):
