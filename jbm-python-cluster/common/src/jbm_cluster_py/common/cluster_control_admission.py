@@ -85,6 +85,11 @@ class ControlPolicyVersions:
         return ((str(a), int(av)), (str(b), int(bv))), lifetime
 
 
+def valid_control_user_id(value: object) -> bool:
+    """JBM user zero is a real account. Missing, boolean and malformed IDs cannot authorize control."""
+    return type(value) in (int, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", str(value)) is not None
+
+
 class ControlAdmissionGrants:
     def __init__(self, redis):
         self.redis = redis
@@ -106,14 +111,15 @@ class ControlAdmissionGrants:
             return None
         actor = row["identity"]
         if (not isinstance(actor, dict) or str(actor.get("tenantId") or actor.get("companyId")) != scope.tenant
-                or not actor.get("userId")):
+                or not valid_control_user_id(actor.get("userId"))):
             return None
         a, b = row["versions"]
         return (tuple(a), tuple(b)), actor, min(remaining, max(0, session_ttl) / 1000)
 
     async def publish(self, scope, bearer, identity, versions, deadline):
         key = scope.key(bearer)
-        if str(identity.get("tenantId") or identity.get("companyId")) != scope.tenant:
+        if (not valid_control_user_id(identity.get("userId"))
+                or str(identity.get("tenantId") or identity.get("companyId")) != scope.tenant):
             return False
         started = time.time()
         async with self.redis.pipeline(transaction=False) as pipe:
