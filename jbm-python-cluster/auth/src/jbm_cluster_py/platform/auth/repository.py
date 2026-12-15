@@ -550,6 +550,8 @@ class AuthRepository:
             async with self.engine.begin() as conn:
                 await _insert_available(conn, "base_account", {
                     "account_id": _new_id(), "user_id": user_id, "account": subject,
+                    # Passwordless identities use the base_account empty-string sentinel.
+                    "password": "",
                     "account_type": "miniapp_wechat", "status": 1, "domain": domain,
                     "must_change_password": 0, "create_time": now, "update_time": now,
                 })
@@ -628,7 +630,7 @@ class AuthRepository:
                             "account_id": _new_id(),
                             "user_id": user_id,
                             "account": mobile,
-                            "password": password_hash,
+                            "password": password_hash or "",
                             "account_type": "mobile",
                             "status": 1,
                             "domain": domain,
@@ -1402,7 +1404,7 @@ SQLITE_DDL = [
       account_id INTEGER PRIMARY KEY,
       user_id INTEGER,
       account VARCHAR(128),
-      password VARCHAR(256),
+      password VARCHAR(256) NOT NULL,
       account_type VARCHAR(32),
       status INTEGER,
       domain VARCHAR(128),

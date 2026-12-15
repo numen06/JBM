@@ -208,6 +208,7 @@ def test_wechat_phone_binds_existing_profile_only_and_never_uses_client_phone(ph
     assert result.status_code == 200, result.text
     account = asyncio.run(service.repository.find_account(MOBILE, "mobile", service.account_domain))
     assert int(account["user_id"]) == 2057849052900044802
+    assert account["password"] == ""
     assert asyncio.run(service.repository.find_users_by_mobile("13900000001")) == []
 
 
@@ -343,6 +344,19 @@ def test_zero_id_administrator_can_bind_phone_and_keep_the_same_account(phone_lo
     user = asyncio.run(service.repository.find_user(0))
     assert user['mobile'] == MOBILE
     assert submit(browser).status_code == 200
+    passwords = asyncio.run(service.repository.password_accounts_for_user(0))
+    assert passwords
+    assert submit(browser, wx_login_code="identity-first").status_code == 200
+    assert submit(browser, wx_login_code="identity-return", wx_phone_code="").status_code == 200
+    assert asyncio.run(service.repository.password_accounts_for_user(0)) == passwords
+
+    async def bindings():
+        async with service.repository.engine.connect() as conn:
+            return (await conn.execute(text(
+                "SELECT user_id,password FROM base_account WHERE account_type='miniapp_wechat'"
+            ))).all()
+
+    assert asyncio.run(bindings()) == [(0, "")]
 
 
 def test_multiple_miniprograms_route_secrets_and_tokens_by_appid_and_enforce_clients(phone_login):

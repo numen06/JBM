@@ -77,8 +77,8 @@ async def test_user_profile_is_shared_across_independent_terminal_sessions(monke
                 VALUES (:uid, 'alice', 'normal', 10, 1, 'Alice', 'Before')
             """), {'uid': user_id})
             await conn.execute(text("""
-                INSERT INTO base_account (account_id, user_id, account, account_type, status, domain)
-                VALUES (1, :uid, 'alice', 'username', 1, '@admin.com')
+                INSERT INTO base_account (account_id, user_id, account, password, account_type, status, domain)
+                VALUES (1, :uid, 'alice', '', 'username', 1, '@admin.com')
             """), {'uid': user_id})
             await conn.execute(text("""
                 CREATE TRIGGER profile_update AFTER UPDATE ON base_user FOR EACH ROW BEGIN
