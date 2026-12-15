@@ -219,10 +219,28 @@ class PushMessageRepository:
         saved["createTime"] = now
         return saved
 
+    def _audience(self, app: str, params: dict, column: str = "msg_body_id") -> str:
+        if not app:
+            return ""
+        if not self._extend_column:
+            raise RuntimeError("应用隔离需要消息扩展字段")
+        data = f"b.{self._extend_column}"
+        # Leave existing untagged history accessible to its original recipient.
+        field = f"json_extract({data}, '$.deliveryApp')"
+        if not self._sqlite:
+            field = f"json_unquote({field})"
+        params["delivery_app"] = app
+        return (
+            f" AND {column} IN (SELECT b.id FROM {BODY_TABLE} b WHERE "
+            f"CASE WHEN json_valid({data}) THEN COALESCE({field}, :delivery_app) "
+            "ELSE :delivery_app END = :delivery_app)"
+        )
+
     async def page_messages(
         self,
         body: Optional[Mapping[str, Any]] = None,
         current_user_id: Optional[int] = None,
+        app: str = "",
     ) -> Dict[str, Any]:
         payload = dict(body or {})
         page_form = page_form_from_body(payload)
@@ -277,6 +295,7 @@ class PushMessageRepository:
             params["keyword"] = f"%{keyword}%"
 
         where_sql = " AND ".join(where_parts) if where_parts else "1=1"
+        where_sql += self._audience(app, params, "i.msg_body_id")
         count_sql = f"""
             SELECT COUNT(1) AS total
             FROM {ITEM_TABLE} i
@@ -322,7 +341,7 @@ class PushMessageRepository:
         contents = [self._to_api_row(dict(row)) for row in rows]
         return java_page(contents, total, page_form)
 
-    async def count_unread(self, user_id: int) -> int:
+    async def count_unread(self, user_id: int, app: str = "") -> int:
         sql = f"""
             SELECT COUNT(1) AS total
             FROM {ITEM_TABLE} i
@@ -330,11 +349,13 @@ class PushMessageRepository:
               AND (i.read_flag IS NULL OR i.read_flag = 0)
               AND i.msg_body_id NOT IN ({EXCLUDE_TEST_MESSAGE_BODY_SQL})
         """
+        params = {"user_id": user_id}
+        sql += self._audience(app, params, "i.msg_body_id")
         async with self.engine.begin() as conn:
-            row = (await conn.execute(text(sql), {"user_id": user_id})).mappings().first()
+            row = (await conn.execute(text(sql), params)).mappings().first()
         return int((row or {}).get("total") or 0)
 
-    async def update_read_flag(self, ids: List[str], read_flag: bool, user_id: int) -> None:
+    async def update_read_flag(self, ids: List[str], read_flag: bool, user_id: int, app: str = "") -> None:
         if not ids:
             return
         placeholders = ", ".join(f":id_{index}" for index, _ in enumerate(ids))
@@ -348,20 +369,23 @@ class PushMessageRepository:
             WHERE msg_id IN ({placeholders})
               AND rec_user_id = :user_id
         """
+        sql += self._audience(app, params)
         async with self.engine.begin() as conn:
             await conn.execute(text(sql), params)
 
-    async def mark_all_read(self, user_id: int) -> None:
+    async def mark_all_read(self, user_id: int, app: str = "") -> None:
         sql = f"""
             UPDATE {ITEM_TABLE}
             SET read_flag = 1, update_time = :update_time
             WHERE rec_user_id = :user_id
               AND (read_flag IS NULL OR read_flag = 0)
         """
+        params = {"user_id": user_id, "update_time": now_text()}
+        sql += self._audience(app, params)
         async with self.engine.begin() as conn:
-            await conn.execute(text(sql), {"user_id": user_id, "update_time": now_text()})
+            await conn.execute(text(sql), params)
 
-    async def delete_by_ids(self, ids: List[str], user_id: int) -> None:
+    async def delete_by_ids(self, ids: List[str], user_id: int, app: str = "") -> None:
         if not ids:
             return
         placeholders = ", ".join(f":id_{index}" for index, _ in enumerate(ids))
@@ -371,6 +395,7 @@ class PushMessageRepository:
             f"DELETE FROM {ITEM_TABLE} WHERE msg_id IN ({placeholders}) "
             "AND rec_user_id = :user_id"
         )
+        sql += self._audience(app, params)
         async with self.engine.begin() as conn:
             await conn.execute(text(sql), params)
 

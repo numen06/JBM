@@ -1,4 +1,5 @@
 import os
+import json
 from contextlib import asynccontextmanager
 from typing import Any, Mapping, Optional
 
@@ -54,6 +55,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     app_config = config or AppConfig.load(app="push")
     sms_config = dict(app_config.get("aliyun.sms", {}) or {})
     push_config = dict(app_config.get("jbm.push", {}) or {})
+    if routes := os.environ.get("JBM_PUSH_APP_ROUTES"):
+        push_config["app-routes"] = json.loads(routes)
     _validate_production_push_config(app_config.profile, sms_config, push_config)
     configure_logging()
     print_jbm_banner()

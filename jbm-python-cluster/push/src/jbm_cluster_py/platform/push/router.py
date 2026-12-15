@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, HTTPException, Request, WebSocket, WebSocke
 
 from jbm_cluster_py.common.auth import UserInfoAuthClient
 from jbm_cluster_py.common.result import ok
+from jbm_cluster_py.platform.push.ntfy_subscription import notifications
 from jbm_cluster_py.platform.push.business_events import BusinessEventService
 from jbm_cluster_py.platform.push.service import PushService, parse_user_id
 
@@ -35,14 +36,39 @@ def build_push_router(
         subprotocol = _select_stomp_subprotocol(websocket.headers.get("sec-websocket-protocol"))
         await websocket.accept(subprotocol=subprotocol)
         current_user_id: Optional[int] = None
+        app = ""
         authorization = None
         next_session_check = 0.0
+        close_code = 1000
+        reader: asyncio.Task | None = None
+
+        async def still_valid(uid: int) -> bool:
+            identity = await auth.authenticate(authorization)
+            return parse_user_id(identity) == uid and service.app_scope(identity) == app
+
+        async def cancel_reader() -> None:
+            nonlocal reader
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+                reader = None
+
+        async def forward_ntfy(uid: int, sub: str, gap: int) -> None:
+            async for item in notifications(service.subscription_settings(app), uid, gap):
+                if current_user_id != uid or auth is None:
+                    return
+                if time.monotonic() >= next_session_check:
+                    # A check in progress must complete before forwarding more data.
+                    if not await still_valid(uid):
+                        return
+                await websocket.send_text(service._message_frame("/user/queue/messages", item, sub))
+
         try:
             while True:
                 if authorization is not None and auth is not None:
                     remaining = next_session_check - time.monotonic()
                     if remaining <= 0:
-                        if parse_user_id(await auth.authenticate(authorization)) != current_user_id:
+                        if not await still_valid(current_user_id):
                             raise PermissionError("消息订阅账号已变化")
                         next_session_check = time.monotonic() + SESSION_RECHECK_SECONDS
                         continue
@@ -60,15 +86,25 @@ def build_push_router(
                 if command in {"CONNECT", "STOMP"}:
                     if auth is None:
                         raise PermissionError("Push WebSocket 未配置认证")
+                    await cancel_reader()
                     service.remove_subscriber(websocket)
                     authorization = _stomp_headers(text).get("Authorization")
                     identity = await auth.authenticate(authorization)
                     current_user_id = parse_user_id(identity)
+                    app = service.app_scope(identity)
                     next_session_check = time.monotonic() + SESSION_RECHECK_SECONDS
                     await websocket.send_text("CONNECTED\nversion:1.2\nheart-beat:0,0\n\n\x00")
                 elif command == "SUBSCRIBE":
-                    service.add_subscriber(websocket, _stomp_headers(text).get("id", "messages"), current_user_id)
+                    await cancel_reader()
+                    headers = _stomp_headers(text)
+                    sub = headers.get("id", "messages")
+                    service.add_subscriber(websocket, sub, current_user_id, app)
+                    if headers.get("x-ntfy") == "1" and current_user_id is not None:
+                        gap = headers.get("x-ntfy-gap", "0")
+                        seconds = int(gap) if gap.isascii() and gap.isdigit() and len(gap) <= 3 else 0
+                        reader = asyncio.create_task(forward_ntfy(current_user_id, sub, min(120, seconds)))
                 elif command == "UNSUBSCRIBE":
+                    await cancel_reader()
                     service.remove_subscriber(websocket)
                 elif command == "DISCONNECT":
                     break
@@ -76,12 +112,18 @@ def build_push_router(
                     logger.debug("Ignoring unsupported STOMP frame command: %s", command)
         except WebSocketDisconnect:
             pass
+        except PermissionError:
+            close_code = 1008
+        except HTTPException as exc:
+            close_code = 1008 if exc.status_code in (401, 403) else 1011
         except Exception as exc:
-            logger.warning("Push websocket closed by error: %s", exc)
+            close_code = 1011
+            logger.warning("Push websocket closed by error: %s", type(exc).__name__)
         finally:
+            await cancel_reader()
             service.remove_subscriber(websocket)
             try:
-                await websocket.close()
+                await websocket.close(code=close_code)
             except Exception:
                 pass
 
@@ -90,22 +132,22 @@ def build_push_router(
         request: Request, body: Optional[Dict[str, Any]] = Body(default=None)
     ) -> Dict[str, Any]:
         user = parse_user_id(request.state.identity)
-        await service.mark_read(_ids(body), user, True)
-        await service.broadcast({"recUserId": user, "kind": "inbox_read_changed"})
+        await service.mark_read(_ids(body), user, True, app=service.app_scope(request.state.identity))
+        await service.broadcast(service.scoped_payload({"recUserId": user, "kind": "inbox_read_changed"}, request.state.identity))
         return ok("标记已读成功", "标记已读成功")
 
     @router.post("/pushMessage/readAllCurr")
     async def read_all_curr(request: Request) -> Dict[str, Any]:
         user = parse_user_id(request.state.identity)
-        await service.mark_all_read(user)
-        await service.broadcast({"recUserId": user, "kind": "inbox_read_changed"})
+        await service.mark_all_read(user, app=service.app_scope(request.state.identity))
+        await service.broadcast(service.scoped_payload({"recUserId": user, "kind": "inbox_read_changed"}, request.state.identity))
         return ok("全部标记已读成功", "全部标记已读成功")
 
     @router.post("/pushMessage/unread")
     async def unread_messages(
         request: Request, body: Optional[Dict[str, Any]] = Body(default=None)
     ) -> Dict[str, Any]:
-        await service.mark_read(_ids(body), parse_user_id(request.state.identity), False)
+        await service.mark_read(_ids(body), parse_user_id(request.state.identity), False, app=service.app_scope(request.state.identity))
         return ok("标记未读成功", "标记未读成功")
 
     @router.post("/pushMessage/pageList")
@@ -113,7 +155,7 @@ def build_push_router(
         request: Request, body: Optional[Dict[str, Any]] = Body(default=None)
     ) -> Dict[str, Any]:
         return ok(
-            await service.page_messages(body, parse_user_id(request.state.identity)),
+            await service.page_messages(body, parse_user_id(request.state.identity), app=service.app_scope(request.state.identity)),
             "查询消息列表成功",
         )
 
@@ -123,14 +165,14 @@ def build_push_router(
         body: Optional[Dict[str, Any]] = Body(default=None),
     ) -> Dict[str, Any]:
         return ok(
-            await service.page_messages(body, parse_user_id(request.state.identity)),
+            await service.page_messages(body, parse_user_id(request.state.identity), app=service.app_scope(request.state.identity)),
             "获取登录人的消息列表成功",
         )
 
     @router.post("/pushMessage/unreadCount")
     async def unread_count(request: Request) -> Dict[str, Any]:
         return ok(
-            await service.unread_count(parse_user_id(request.state.identity)),
+            await service.unread_count(parse_user_id(request.state.identity), app=service.app_scope(request.state.identity)),
             "获取未读消息数成功",
         )
 
@@ -138,7 +180,7 @@ def build_push_router(
     async def delete_by_ids(
         request: Request, body: Optional[Dict[str, Any]] = Body(default=None)
     ) -> Dict[str, Any]:
-        await service.delete_messages(_ids(body), parse_user_id(request.state.identity))
+        await service.delete_messages(_ids(body), parse_user_id(request.state.identity), app=service.app_scope(request.state.identity))
         return ok(True, "删除站内信成功")
 
     @router.post("/pushMessage/sendUserMessage")
@@ -148,13 +190,13 @@ def build_push_router(
         request: Request,
         body: Optional[Dict[str, Any]] = Body(default=None),
     ) -> Dict[str, Any]:
-        await service.send_test(body or {}, parse_user_id(request.state.identity))
+        await service.send_test(service.scoped_payload(body or {}, request.state.identity), parse_user_id(request.state.identity))
         return ok("发送推送消息成功", "发送推送消息成功")
 
     @router.post("/pushMessage/testSend")
     async def test_send(request: Request) -> Dict[str, Any]:
         await service.send_test(
-            {"title": "管理员测试信息", "content": "Python push test"},
+            service.scoped_payload({"title": "管理员测试信息", "content": "Python push test"}, request.state.identity),
             parse_user_id(request.state.identity),
         )
         return ok(True)
@@ -165,7 +207,7 @@ def build_push_router(
         body: Dict[str, Any] = Body(default_factory=dict),
     ) -> Dict[str, Any]:
         return ok(
-            await service.send_test(body, parse_user_id(request.state.identity)),
+            await service.send_test(service.scoped_payload(body, request.state.identity), parse_user_id(request.state.identity)),
             "测试消息已发送",
         )
 
@@ -175,7 +217,7 @@ def build_push_router(
         body: Dict[str, Any] = Body(default_factory=dict),
     ) -> Dict[str, Any]:
         return ok(
-            await service.start_perf(body, parse_user_id(request.state.identity)),
+            await service.start_perf(service.scoped_payload(body, request.state.identity), parse_user_id(request.state.identity)),
             "轻压测任务已启动",
         )
 
@@ -284,7 +326,7 @@ def build_push_router(
         payload = dict(body or {})
         payload.setdefault("pushWay", "sms")
         return ok(
-            await service.publish_message(payload, parse_user_id(request.state.identity)),
+            await service.publish_message(service.scoped_payload(payload, request.state.identity), parse_user_id(request.state.identity)),
             "通知请求已提交",
         )
 
@@ -296,7 +338,7 @@ def build_push_router(
         payload = dict(body or {})
         payload.setdefault("pushWay", "email")
         return ok(
-            await service.publish_message(payload, parse_user_id(request.state.identity)),
+            await service.publish_message(service.scoped_payload(payload, request.state.identity), parse_user_id(request.state.identity)),
             "通知请求已提交",
         )
 
@@ -305,7 +347,7 @@ def build_push_router(
         request: Request, body: Optional[Dict[str, Any]] = Body(default=None),
     ) -> Dict[str, Any]:
         payload = {**dict(body or {}), "pushWay": "ntfy"}
-        return ok(await service.publish_message(payload, parse_user_id(request.state.identity)), "通知请求已提交")
+        return ok(await service.publish_message(service.scoped_payload(payload, request.state.identity), parse_user_id(request.state.identity)), "通知请求已提交")
 
     @router.post("/notification/send/mqtt")
     async def notification_send_mqtt(
@@ -315,7 +357,7 @@ def build_push_router(
         payload = dict(body or {})
         payload.setdefault("pushWay", "mqtt")
         return ok(
-            await service.publish_message(payload, parse_user_id(request.state.identity)),
+            await service.publish_message(service.scoped_payload(payload, request.state.identity), parse_user_id(request.state.identity)),
             "通知请求已提交",
         )
 
@@ -327,7 +369,7 @@ def build_push_router(
         payload = dict(body or {})
         payload.setdefault("pushWay", "wechat")
         return ok(
-            await service.publish_message(payload, parse_user_id(request.state.identity)),
+            await service.publish_message(service.scoped_payload(payload, request.state.identity), parse_user_id(request.state.identity)),
             "通知请求已提交",
         )
 
@@ -339,7 +381,7 @@ def build_push_router(
         payload = dict(body or {})
         payload.setdefault("pushWay", "miniapp")
         return ok(
-            await service.publish_message(payload, parse_user_id(request.state.identity)),
+            await service.publish_message(service.scoped_payload(payload, request.state.identity), parse_user_id(request.state.identity)),
             "通知请求已提交",
         )
 
@@ -351,7 +393,7 @@ def build_push_router(
         payload = dict(body or {})
         payload.setdefault("pushWay", "app")
         return ok(
-            await service.publish_message(payload, parse_user_id(request.state.identity)),
+            await service.publish_message(service.scoped_payload(payload, request.state.identity), parse_user_id(request.state.identity)),
             "通知请求已提交",
         )
 

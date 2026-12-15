@@ -65,3 +65,32 @@ ntfy 账号需授予对应个人主题的只读权限；不要为普通用户开
 线上验证标准发送入口 → RabbitMQ → Push 消费者 → 独立用户 topic 的 WSS 接收和消息记录。
 后续核对真实账号发现超级管理员 ID 为 0，现已修正为 `jbm-user-0`，不能将其当作广播。
 旧版 `dangxiao-alerts` 默认主题已从 JBM 配置移除。
+
+## Android 后台接收
+
+APP 登录后使用平台现有的 `/jbm-api/push/ws`。允许系统通知并开启消息中心的「后台消息提醒」后，Android 前台服务维护一条 WSS 连接，通知栏显示连接状态。关闭开关后保留站内消息。手动强行停止、系统杀进程和设备重启后需要重新打开 APP。投递验收要核对系统通知，不能只看发送接口返回的 sent。
+
+订阅端默认关闭。下面是 DEBUG 的 JBM Push 服务配置，和 8 号发布渠道使用同一服务地址和主题前缀。
+
+```yaml
+jbm:
+  push:
+    ntfy-reader:
+      enabled: true
+      server-url: https://notify.hz-aitech.com
+      topic-prefix: feige-debug
+      token-file: /run/ntfy/reader
+```
+
+- DEBUG 的只读卷 `feige-debug-jbm-ntfy-reader` 挂载到 `/run/ntfy:ro`。重新创建容器时保留挂载和上述配置。使用部署环境的密钥管理工具轮换，令牌只对运行用户可读。
+- DEBUG 的订阅和发布账号分别只读、只写 `feige-debug-user-*`。正式环境使用独立账号和前缀，禁止把读令牌放入渠道、APP、镜像或仓库。
+- STOMP CONNECT 复用用户会话。SUBSCRIBE 的 `x-ntfy:1` 请求接入 ntfy，服务端按已认证用户 ID 确定唯一主题。短时重连允许 `x-ntfy-gap` 指定最多 120 秒的补收时间。退订、会话失效或连接关闭时取消订阅。
+- 原有站内消息仍走 JBM。ntfy 渠道消息使用返回的消息 ID 对实时流和站内记录去重。直接向 ntfy 发送的内容不会自行生成 JBM 站内记录。
+- 当前每个启用的连接占一个上游订阅。放量前核对 ntfy 对同一来源的订阅上限及反向代理的流式响应设置。上游异常时保留原 JBM 推送，按退避间隔恢复订阅。
+- 回归时分别核对前台、退到桌面、熄屏、划掉任务、断网恢复、切换用户和退出。比对渠道回执的 messageId、STOMP 的 ntfy 消息 ID 和 Android 系统通知标签。禁用后台提醒后，后台收到的消息应只进入消息中心。
+
+### 应用隔离
+
+多应用部署配置 `jbm.push.app-routes` 或服务变量 `JBM_PUSH_APP_ROUTES`（JSON 对象）。键为该环境的应用 ID 字符串。每个值含 `client`（租户告警使用的应用客户端）、唯一的 `topic-prefix` 和可选的 `reader`（结构同上述 ntfy-reader）。订阅账号只读本应用前缀，8 号发布渠道只写本应用前缀。不同应用不得复用前缀。启用后不再使用全局订阅配置。
+
+HTTP 和 WebSocket 使用已认证的应用 ID。客户端提交的 deliveryApp 由服务端覆盖。新消息的实时投递、列表、未读、标记和删除按应用和用户过滤。同一应用的不同终端共享已读状态。历史无归属记录继续按原收件人可见，不自动改写或重新推送。未指定应用的旧渠道作业仍走原渠道。

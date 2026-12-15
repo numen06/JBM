@@ -25,6 +25,8 @@ class OrganizationNotices:
         awaiting = event["stage"] == "requested"
         state = str(event["status"])
         scope = {"tenantId": str(tenant), "requestId": str(request)}
+        if event.get("app_id"):
+            scope["deliveryApp"] = str(event["app_id"])
         recipients = []
         if awaiting:
             async with self.repository.engine.connect() as conn:

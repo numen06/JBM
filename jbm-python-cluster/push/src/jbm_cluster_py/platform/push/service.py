@@ -60,6 +60,16 @@ class PushService:
         self.sms_config = dict(sms_config or {})
         self.email_config = dict(email_config or {})
         self.push_config = dict(push_config or {})
+        routes = self.push_config.get("app-routes", {})
+        prefixes = set()
+        for app, route in routes.items():
+            prefix = route.get("topic-prefix")
+            if not str(app).isdigit() or not prefix or prefix in prefixes:
+                raise ValueError("消息应用路由缺少应用编号或主题前缀重复")
+            ntfy.validate_config({"serverUrl": "https://localhost", "topicPrefix": prefix})
+            if route.get("reader") and route["reader"].get("topic-prefix") != prefix:
+                raise ValueError("消息应用发布和订阅前缀不一致")
+            prefixes.add(prefix)
         self.messages: List[Dict[str, Any]] = []
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self.push_configs: List[Dict[str, Any]] = []
@@ -69,10 +79,36 @@ class PushService:
         self._subscribers: Dict[Any, Dict[str, Any]] = {}
         self._pnvs_sms_client: Any = None
 
-    def add_subscriber(self, websocket: Any, subscription_id: str = "messages", user_id: Optional[int] = None) -> None:
+    def app_scope(self, identity: Mapping[str, Any]) -> str:
+        if not self.push_config.get("app-routes"):
+            return ""
+        app = str(identity.get("appId") or identity.get("app_id") or "")
+        if not app.isdigit() or len(app) > 20:
+            raise PermissionError("消息服务缺少已认证应用")
+        return app
+
+    def scoped_payload(self, payload, identity):
+        extra = dict(payload.get("extend") or {})
+        extra.pop("deliveryApp", None)
+        if app := self.app_scope(identity):
+            extra["deliveryApp"] = app
+        return {**payload, "extend": extra}
+
+    def subscription_settings(self, app: str):
+        routes = self.push_config.get("app-routes")
+        if not routes:
+            return self.push_config
+        return {"ntfy-reader": routes.get(app, {}).get("reader")}
+
+    @staticmethod
+    def visible(row, app):
+        # Historical messages without application metadata retain their original audience.
+        return not app or str((row.get("extend") or {}).get("deliveryApp") or app) == app
+
+    def add_subscriber(self, websocket: Any, subscription_id: str = "messages", user_id: Optional[int] = None, app: str = "") -> None:
         if user_id is None:
             raise PermissionError("消息订阅需要先认证")
-        self._subscribers[websocket] = {"subscription_id": subscription_id, "user_id": user_id}
+        self._subscribers[websocket] = {"subscription_id": subscription_id, "user_id": user_id, "app": app}
 
     def remove_subscriber(self, websocket: Any) -> None:
         self._subscribers.pop(websocket, None)
@@ -85,6 +121,8 @@ class PushService:
             return
         stale = []
         for websocket, subscriber in list(self._subscribers.items()):
+            if not self.visible(message, subscriber.get("app")):
+                continue
             subscriber_user_id = self._int_or_none(subscriber.get("user_id"))
             if subscriber_user_id is None or rec_user_id != subscriber_user_id:
                 continue
@@ -97,12 +135,12 @@ class PushService:
         for websocket in stale:
             self.remove_subscriber(websocket)
 
-    async def page_messages(self, body: Optional[Dict[str, Any]], current_user_id: Optional[int] = None) -> Dict[str, Any]:
+    async def page_messages(self, body: Optional[Dict[str, Any]], current_user_id: Optional[int] = None, app: str = "") -> Dict[str, Any]:
         if self.message_repository is not None:
-            return await self.message_repository.page_messages(body, current_user_id)
+            return await self.message_repository.page_messages(body, current_user_id, app=app)
         payload = body or {}
         page_form = payload.get("pageForm") or {}
-        rows = list(self.messages)
+        rows = [row for row in self.messages if self.visible(row, app)]
         if current_user_id is not None:
             rows = [
                 row
@@ -126,37 +164,37 @@ class PushService:
         start = (curr_page - 1) * page_size
         return page_result(rows[start : start + page_size], len(rows), curr_page, page_size)
 
-    async def unread_count(self, user_id: int) -> int:
+    async def unread_count(self, user_id: int, app: str = "") -> int:
         if self.message_repository is not None:
-            return await self.message_repository.count_unread(user_id)
+            return await self.message_repository.count_unread(user_id, app=app)
         return sum(
             1
             for row in self.messages
-            if self._int_or_none(row.get("recUserId")) == user_id and not row.get("readFlag")
+            if self._int_or_none(row.get("recUserId")) == user_id and self.visible(row, app) and not row.get("readFlag")
         )
 
-    async def mark_read(self, ids: Iterable[str], user_id: int, read_flag: bool = True) -> None:
+    async def mark_read(self, ids: Iterable[str], user_id: int, read_flag: bool = True, app: str = "") -> None:
         if self.message_repository is not None:
             await self.message_repository.update_read_flag(
-                [str(item) for item in ids], read_flag, user_id
+                [str(item) for item in ids], read_flag, user_id, app=app
             )
             return
         id_set = {str(item) for item in ids}
         for row in self.messages:
-            if str(row.get("msgId")) in id_set and int(row.get("recUserId") or 0) == user_id:
+            if str(row.get("msgId")) in id_set and int(row.get("recUserId") or 0) == user_id and self.visible(row, app):
                 row["readFlag"] = read_flag
 
-    async def mark_all_read(self, user_id: int) -> None:
+    async def mark_all_read(self, user_id: int, app: str = "") -> None:
         if self.message_repository is not None:
-            await self.message_repository.mark_all_read(user_id)
+            await self.message_repository.mark_all_read(user_id, app=app)
             return
         for row in self.messages:
-            if int(row.get("recUserId") or 0) == user_id:
+            if int(row.get("recUserId") or 0) == user_id and self.visible(row, app):
                 row["readFlag"] = True
 
-    async def delete_messages(self, ids: Iterable[str], user_id: int) -> None:
+    async def delete_messages(self, ids: Iterable[str], user_id: int, app: str = "") -> None:
         if self.message_repository is not None:
-            await self.message_repository.delete_by_ids([str(item) for item in ids], user_id)
+            await self.message_repository.delete_by_ids([str(item) for item in ids], user_id, app=app)
             return
         id_set = {str(item) for item in ids}
         self.messages = [
@@ -164,6 +202,7 @@ class PushService:
             for row in self.messages
             if str(row.get("msgId")) not in id_set
             or int(row.get("recUserId") or 0) != user_id
+            or not self.visible(row, app)
         ]
 
     def push_queue_name(self) -> str:
@@ -252,6 +291,10 @@ class PushService:
             if user in completed:
                 continue
             event = {**payload, 'recUserId': user}
+            for app, route in (self.push_config.get("app-routes") or {}).items():
+                if client and client == route.get("client"):
+                    event["extend"] = {**scope, "deliveryApp": str(app)}
+                    break
             event.pop('recipientType', None)
             event.pop('_tenantRetry', None)
             event.pop('deliveredRecipientIds', None)
@@ -360,6 +403,17 @@ class PushService:
     async def _deliver_ntfy(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
         try:
             rows = await self._raw_ntfy_configs()
+            routes = self.push_config.get("app-routes")
+            app = str((payload.get("extend") or {}).get("deliveryApp") or "")
+            if routes and not app:
+                # Keep legacy jobs on the original channel even after new channels are added.
+                reserved = {route["topic-prefix"] for route in routes.values()}
+                rows = [r for r in rows if ntfy.validate_config(r.get("releaseContent"))["topicPrefix"] not in reserved]
+            if routes and app:
+                prefix = routes.get(app, {}).get("topic-prefix")
+                if not prefix:
+                    raise ValueError("ntfy 当前应用未配置渠道")
+                rows = [r for r in rows if ntfy.validate_config(r.get("releaseContent"))["topicPrefix"] == prefix]
             config_id = payload.get("ntfyConfigId") or (payload.get("extend") or {}).get("ntfyConfigId")
             if config_id is not None:
                 rows = [row for row in rows if str(row.get("id")) == str(config_id)]
