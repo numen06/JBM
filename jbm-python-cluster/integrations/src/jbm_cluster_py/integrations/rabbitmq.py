@@ -14,6 +14,10 @@ RawMessageHandler = Callable[[Any], Awaitable[None]]
 MAX_DELIVERY_RETRY = 3
 
 
+class RetryPublicationError(RuntimeError):
+    """The broker did not confirm a durable handoff. Keep the original message."""
+
+
 class RabbitMQClient:
     DELIVERY_QUEUE = "jbm.webhook.delivery"
     DLX_EXCHANGE = "jbm.webhook.delivery.dlx"
@@ -47,7 +51,7 @@ class RabbitMQClient:
 
         self._stopped = False
         self.connection = await aio_pika.connect_robust(self.url)
-        self.channel = await self.connection.channel()
+        self.channel = await self.connection.channel(on_return_raises=True)
         await self.channel.set_qos(prefetch_count=self.prefetch_count)
 
     async def declare_delivery_topology(self) -> None:
@@ -84,11 +88,16 @@ class RabbitMQClient:
         queue = await self.channel.declare_queue(queue_name, durable=True)
 
         async def on_message(message: Any) -> None:
-            async with message.process():
+            async with message.process(ignore_processed=True):
                 payload = json.loads(message.body.decode("utf-8"))
                 if isinstance(payload, str):
                     payload = json.loads(payload)
-                await handler(payload)
+                try:
+                    await handler(payload)
+                except RetryPublicationError:
+                    logger.error("Retry publication failed for queue %s, requeuing", queue_name)
+                    await asyncio.sleep(1)
+                    await message.nack(requeue=True)
 
         await queue.consume(on_message)
         logger.info("Consuming RabbitMQ queue %s", queue_name)

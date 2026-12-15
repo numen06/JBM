@@ -134,8 +134,10 @@ async def test_partial_delivery_retry_skips_completed_recipients(tmp_path, monke
             raise ConnectionError('temporary persistence failure')
         await original(payload)
 
-    async def defer(payload):
+    async def defer(payload, *, reason):
+        assert reason == "recipient_delivery_unavailable"
         pending.append(payload)
+        return {"deliveryStatus": "pending", "reason": reason}
 
     monkeypatch.setattr(service, '_deliver_websocket', fail_second)
     monkeypatch.setattr(service, '_defer_tenant_message', defer)
@@ -147,3 +149,57 @@ async def test_partial_delivery_retry_skips_completed_recipients(tmp_path, monke
         assert await repo.count_unread(101) == await repo.count_unread(102) == 1
     finally:
         await repo.stop()
+
+
+@pytest.mark.asyncio
+async def test_bounded_retries_persist_unresolved_messages_and_reuse_queue():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jbm_cluster_py.integrations.rabbitmq import RetryPublicationError
+
+    channel = SimpleNamespace(declare_queue=AsyncMock(), default_exchange=SimpleNamespace(publish=AsyncMock()))
+    repo = SimpleNamespace(tenant_admin_recipients=AsyncMock(return_value=[]))
+    service = PushService(message_repository=repo, rabbitmq=SimpleNamespace(channel=channel))
+    original = event()
+    assert (await service.handle_push_event(original))['deliveryStatus'] == 'pending'
+    first = json.loads(channel.default_exchange.publish.call_args.args[0].body)
+    assert first == {**original, '_tenantRetry': 1}
+    assert (await service.handle_push_event(first))['deliveryStatus'] == 'parked'
+    assert channel.declare_queue.call_args.kwargs == {'durable': True, 'arguments': {}}
+    parked = channel.default_exchange.publish.call_args
+    assert parked.kwargs['routing_key'] == service.push_queue_name() + '.tenant-admin.parked'
+    assert parked.kwargs['mandatory'] and parked.args[0].delivery_mode == 2
+    assert json.loads(parked.args[0].body) == first
+    repo.tenant_admin_recipients.side_effect = TimeoutError
+    for attempt in range(4):
+        result = await service.handle_push_event({**original, '_tenantRetry': attempt})
+        assert result['deliveryStatus'] == ('pending' if attempt < 3 else 'parked')
+    assert channel.declare_queue.await_count == 2
+    channel.default_exchange.publish.side_effect = ConnectionError
+    with pytest.raises(RetryPublicationError):
+        await service.handle_push_event(first)
+    channel.default_exchange.publish.side_effect = None
+    await service.handle_push_event(first)
+    assert channel.declare_queue.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_retry_publish_failure_requeues_original(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from jbm_cluster_py.integrations.rabbitmq import RabbitMQClient, RetryPublicationError
+
+    @asynccontextmanager
+    async def process(ignore_processed):
+        assert ignore_processed
+        yield
+
+    client = RabbitMQClient({})
+    queue = SimpleNamespace(consume=AsyncMock())
+    client.channel = SimpleNamespace(declare_queue=AsyncMock(return_value=queue))
+    monkeypatch.setattr('jbm_cluster_py.integrations.rabbitmq.asyncio.sleep', AsyncMock())
+    await client.consume_json('test', AsyncMock(side_effect=RetryPublicationError))
+    incoming = SimpleNamespace(body=b'{}', process=process, nack=AsyncMock())
+    await queue.consume.call_args.args[0](incoming)
+    incoming.nack.assert_awaited_once_with(requeue=True)

@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 from urllib.parse import quote
 
 import httpx
+from jbm_cluster_py.integrations.rabbitmq import RetryPublicationError
 from jbm_cluster_py.platform.push import ntfy
 from jbm_cluster_py.common.masterdata import model_dump_compat
 from jbm_cluster_py.common.result import page_result
@@ -50,6 +51,9 @@ class PushService:
         push_config: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.rabbitmq = rabbitmq
+        self._retry_channel = None
+        self._retry_queues: set[str] = set()
+        self._retry_lock = asyncio.Lock()
         self.rabbitmq_config = dict(rabbitmq_config or {})
         self.message_repository = message_repository
         self.config_repository = config_repository
@@ -237,12 +241,11 @@ class PushService:
             if self.message_repository is None:
                 raise ValueError('Tenant directory is unavailable')
             users = await self.message_repository.tenant_admin_recipients(tenant, client)
-            if not users:
-                raise ValueError('No active tenant administrator')
         except Exception as exc:
-            logger.warning('Tenant notification deferred: tenant=%s error=%s', tenant, type(exc).__name__)
-            await self._defer_tenant_message(payload)
-            return {'deliveryStatus': 'pending', 'reason': 'tenant_admin_unavailable'}
+            logger.warning('Tenant directory lookup failed: %s', type(exc).__name__)
+            return await self._defer_tenant_message(payload, reason='directory_unavailable')
+        if not users:
+            return await self._defer_tenant_message(payload)
         deliveries = []
         completed = {int(user) for user in payload.get('deliveredRecipientIds', [])}
         for user in users:
@@ -250,31 +253,55 @@ class PushService:
                 continue
             event = {**payload, 'recUserId': user}
             event.pop('recipientType', None)
+            event.pop('_tenantRetry', None)
+            event.pop('deliveredRecipientIds', None)
             try:
                 deliveries.append(await self.handle_push_event(event))
             except Exception:
-                await self._defer_tenant_message({**payload, 'deliveredRecipientIds': sorted(completed)})
-                return {'deliveryStatus': 'pending', 'reason': 'recipient_delivery_unavailable'}
+                return await self._defer_tenant_message(
+                    {**payload, 'deliveredRecipientIds': sorted(completed)},
+                    reason='recipient_delivery_unavailable',
+                )
             completed.add(user)
         return {'deliveryStatus': 'failed' if any(d and d.get('deliveryStatus') == 'failed' for d in deliveries) else 'sent',
                 'recipientCount': len(users), 'deliveries': deliveries}
 
-    async def _defer_tenant_message(self, payload: Mapping[str, Any]) -> None:
-        """Keep unresolved audiences durable without blocking other recipients."""
+    async def _defer_tenant_message(
+        self, payload: Mapping[str, Any], *, reason: str = 'tenant_admin_unavailable'
+    ) -> Dict[str, Any]:
+        """One membership refresh or up to three transient retries. Never widen scope."""
         import aio_pika
 
-        channel = getattr(self.rabbitmq, 'channel', None)
-        if channel is None:
-            raise RuntimeError('Tenant notification retry broker is unavailable')
-        queue = self.push_queue_name() + '.tenant-admin.retry'
-        await channel.declare_queue(queue, durable=True, arguments={
+        attempt = payload.get('_tenantRetry', 0)
+        limit = 1 if reason == 'tenant_admin_unavailable' else 3
+        park = type(attempt) is not int or not 0 <= attempt < limit
+        queue = self.push_queue_name() + ('.tenant-admin.parked' if park else '.tenant-admin.retry')
+        arguments = {} if park else {
             'x-message-ttl': 300_000, 'x-dead-letter-exchange': '',
             'x-dead-letter-routing-key': self.push_queue_name(),
-        })
-        await channel.default_exchange.publish(aio_pika.Message(
-            body=json.dumps(dict(payload), ensure_ascii=False).encode('utf-8'),
-            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-        ), routing_key=queue)
+        }
+        body = dict(payload) if park else {**payload, '_tenantRetry': attempt + 1}
+        channel = getattr(self.rabbitmq, 'channel', None)
+        try:
+            if channel is None:
+                raise RuntimeError('Tenant notification broker is unavailable')
+            # RobustChannel retains each declared queue for reconnect. Declare once per channel.
+            async with self._retry_lock:
+                if self._retry_channel is not channel:
+                    self._retry_queues.clear()
+                    self._retry_channel = channel
+                if queue not in self._retry_queues:
+                    await channel.declare_queue(queue, durable=True, arguments=arguments)
+                    self._retry_queues.add(queue)
+            await channel.default_exchange.publish(aio_pika.Message(
+                body=json.dumps(body, ensure_ascii=False).encode('utf-8'),
+                headers={'tenant-defer-reason': reason},
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+            ), routing_key=queue, mandatory=True, timeout=10)
+        except Exception as exc:
+            self._retry_queues.discard(queue)
+            raise RetryPublicationError('Tenant notification was not confirmed') from exc
+        return {'deliveryStatus': 'parked' if park else 'pending', 'reason': reason}
 
     async def _deliver_websocket(self, payload: Mapping[str, Any]) -> None:
         rec_user_id = self._event_rec_user_id(payload)
