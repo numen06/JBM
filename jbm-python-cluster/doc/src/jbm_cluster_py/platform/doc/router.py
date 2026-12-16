@@ -94,7 +94,7 @@ def build_doc_router(service: DocService) -> APIRouter:
     async def profile_avatar(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
         identity = getattr(request.state, 'identity', None) or {}
         user_id = identity.get('userId')
-        if not user_id:
+        if user_id is None or not str(user_id).isdecimal():
             raise HTTPException(403, '请先登录')
         content = await file.read(2 * 1024 * 1024 + 1)
         if not content or len(content) > 2 * 1024 * 1024:

@@ -53,6 +53,8 @@ def test_avatar_is_account_scoped_without_document_grants(tmp_path, monkeypatch)
     async def member(self, request, service):
         identity = {'userId': int(request.headers.get('X-Test-User', '7')),
                     'tenantId': int(request.headers.get('X-Test-Tenant', '1'))}
+        if identity['userId'] == 0:
+            identity['admin'] = True
         authorize_api(service, request.method, request.url.path, identity)
         return identity
 
@@ -73,3 +75,10 @@ def test_avatar_is_account_scoped_without_document_grants(tmp_path, monkeypatch)
         assert client.get('/get/' + path, headers={'X-Test-User': '8'}).status_code == 403
         assert client.get('/remove/' + path).status_code == 403
         assert client.get('/get/fixture/avatar.png').status_code == 403
+
+        root = {'X-Test-User': '0'}
+        saved = client.post('/profile-avatar', files=files, headers=root)
+        assert saved.status_code == 200
+        root_path = saved.json()['result']
+        assert client.get('/get/' + root_path, headers=root).status_code == 200
+        assert client.get('/get/' + root_path, headers={'X-Test-User': '7'}).status_code == 403
