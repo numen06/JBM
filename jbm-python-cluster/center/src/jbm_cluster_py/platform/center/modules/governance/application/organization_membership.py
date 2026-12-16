@@ -18,6 +18,10 @@ from .access import is_platform, tenant_id
 INVITED_ROLE = "iot_viewer"
 SINGLE_USE = "single"
 
+# The integrated web host and Feige clients use distinct OAuth applications.
+# Only single-use links can cross this pair, never arbitrary tenant apps.
+FEIGE_INVITE_APPS = frozenset({1805188141576134658, 1636962232823})
+
 
 def _time() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -25,11 +29,13 @@ def _time() -> datetime:
 
 def _caller(request: Request) -> tuple[int, int]:
     identity = request.state.identity
-    app = int(identity.get("appId") or 0)
-    user = int(identity.get("userId") or 0)
-    if app <= 0 or user <= 0 or identity.get("credentialType") == "api_key":
+    app = str(identity.get("appId"))
+    user = str(identity.get("userId"))
+    if (identity.get("credentialType") == "api_key"
+            or not app.isascii() or not app.isdecimal() or len(app) > 19 or int(app) <= 0
+            or not user.isascii() or not user.isdecimal() or len(user) > 19):
         raise HTTPException(403, "请使用个人账号登录")
-    return app, user
+    return int(app), int(user)
 
 
 def _digest(raw: Any) -> str:
@@ -79,20 +85,41 @@ class OrganizationMembership:
               AND (m.expire_time IS NULL OR m.expire_time>CURRENT_TIMESTAMP)
         """ + locking, {"tenant": tenant, "user": user})
 
+    async def home_account(self, conn, tenant: int, user: int):
+        # Older company accounts have a home organization but no secondary
+        # membership row. Never revive an expired/revoked membership.
+        return await self.row(conn, """
+            SELECT u.user_name FROM base_user u
+            WHERE u.user_id=:user AND u.status=1 AND u.company_id=:tenant
+              AND NOT EXISTS (SELECT 1 FROM base_user_org m
+                              WHERE m.user_id=u.user_id AND m.org_id=:tenant)
+        """, {"tenant": tenant, "user": user})
+
     async def admin(self, conn, organization, app: int, user: int) -> bool:
         tenant = organization["id"]
-        if not await self.member(conn, tenant, user):
+        member = await self.member(conn, tenant, user)
+        home = await self.home_account(conn, tenant, user) if not member else None
+        if not member and not home:
             return False
         if organization["manager_id"] == user:
             return True
+        # JBM's built-in admin can invite in its own company only. Tenant
+        # selection, delegated projects and platform roles do not grant this.
+        if user == 0 and app in FEIGE_INVITE_APPS:
+            if await self.row(conn, """
+                SELECT 1 FROM base_user WHERE user_id=0 AND user_name='admin'
+                  AND status=1 AND company_id=:tenant
+            """, {"tenant": tenant}):
+                return True
         return bool(await self.row(conn, """
             SELECT 1 AS allowed FROM base_role_user ru
             JOIN base_role r ON r.role_id=ru.role_id AND r.status=1
             WHERE ru.user_id=:user AND ru.tenant_id=:tenant AND ru.app_id=:app
+              AND (r.app_id IS NULL OR r.app_id=:app)
               AND r.role_code IN ('tenant_admin','iot_admin')
         """, {"tenant": tenant, "app": app, "user": user}))
 
-    async def role(self, conn, tenant: int, app: int, user: int, code: str):
+    async def configured_role(self, conn, app: int, code: str):
         role = await self.row(conn, """
             SELECT role_id FROM base_role WHERE role_code=:code AND status=1
               AND (app_id=:app OR app_id IS NULL)
@@ -100,7 +127,11 @@ class OrganizationMembership:
         """, {"app": app, "code": code})
         if not role:
             raise HTTPException(409, "当前应用未配置相应角色")
-        params = {"tenant": tenant, "app": app, "user": user, "role": role["role_id"]}
+        return role["role_id"]
+
+    async def role(self, conn, tenant: int, app: int, user: int, code: str):
+        role_id = await self.configured_role(conn, app, code)
+        params = {"tenant": tenant, "app": app, "user": user, "role": role_id}
         await conn.execute(text("""
             DELETE FROM base_role_user WHERE user_id=:user AND tenant_id=:tenant AND app_id=:app
               AND role_id IN (SELECT role_id FROM base_role WHERE role_code IN ('iot_viewer','iot_admin'))
@@ -129,6 +160,7 @@ class OrganizationMembership:
         async with self.transaction() as conn:
             org = await self.organization(conn, tenant, app, lock=True)
             await self.require_admin(conn, org, app, issuer, False)
+            await self.configured_role(conn, app, INVITED_ROLE)
             if mode != "targeted":
                 accounts = []
             elif mobile:
@@ -147,7 +179,8 @@ class OrganizationMembership:
             if len(accounts) > 1 or (mode == "targeted" and not accounts and not mobile):
                 raise HTTPException(409, "账号不可邀请或已加入组织")
             invitee = accounts[0]["user_id"] if accounts else 0
-            if invitee and await self.member(conn, tenant, invitee):
+            if accounts and (not invitee or await self.member(conn, tenant, invitee)
+                             or await self.home_account(conn, tenant, invitee)):
                 raise HTTPException(409, "账号不可邀请或已加入组织")
             await conn.execute(text("""
                 INSERT INTO base_organization_invite
@@ -201,8 +234,16 @@ class OrganizationMembership:
             conn, "SELECT * FROM base_organization_invite WHERE digest=:digest" + locking, {"digest": digest}
         )
         mismatch = "邀请无效或与你当前登录的账号不匹配"
-        if not invite or invite["app_id"] != app:
+        if not invite:
             raise HTTPException(404, mismatch)
+        if invite["app_id"] != app:
+            if invite["join_mode"] != SINGLE_USE or {invite["app_id"], app} != FEIGE_INVITE_APPS:
+                raise HTTPException(404, mismatch)
+            source = await self.organization(conn, invite["tenant_id"], invite["app_id"])
+            if invite["accepted_at"] is None and not await self.admin(
+                conn, source, invite["app_id"], invite["issuer_id"]
+            ):
+                raise HTTPException(410, "邀请人已失去组织管理权限")
         if invite["join_mode"] == SINGLE_USE:
             if invite["accepted_at"] is not None and invite["invitee_id"] != user:
                 raise HTTPException(410, "此邀请已被使用，请联系管理员重新发送")
@@ -211,7 +252,9 @@ class OrganizationMembership:
             return invite
         if invite["join_mode"] != "targeted":
             raise HTTPException(410, "旧邀请已停用，请联系管理员重新发送")
-        if invite["invitee_id"] != user:
+        # A zero invitee is an unclaimed mobile invitation, even when the
+        # authenticated user happens to have ID zero.
+        if invite["invitee_id"] == 0 or invite["invitee_id"] != user:
             if invite["invitee_id"] != 0 or not invite["invitee_mobile_digest"]:
                 raise HTTPException(404, mismatch)
             verified = await self.row(conn, """
@@ -250,11 +293,15 @@ class OrganizationMembership:
             if accept:
                 invite = await self.invitation(conn, digest, code, app, user, lock=True)
             current = await self.member(conn, tenant, user, lock=accept)
+            if not current and invite["join_mode"] == SINGLE_USE:
+                current = await self.home_account(conn, tenant, user)
             if invite["accepted_at"] is not None and not current:
                 raise HTTPException(410, "已退出或被移出，请使用新的邀请")
             if invite["accepted_at"] is None and not await self.admin(conn, org, app, invite["issuer_id"]):
                 raise HTTPException(410, "邀请人已失去组织管理权限")
             shared = invite["join_mode"] == SINGLE_USE
+            if not current:
+                await self.configured_role(conn, app, INVITED_ROLE)
             if accept and invite["accepted_at"] is None and not (shared and current):
                 now = _time()
                 params = {"digest": digest, "tenant": tenant, "app": app, "user": user, "now": now}
@@ -360,9 +407,11 @@ class OrganizationMembership:
     async def current(self, tenant, app, user):
         async with self.engine.connect() as conn:
             org = await self.organization(conn, tenant, app)
-            if not await self.member(conn, tenant, user):
+            member = await self.member(conn, tenant, user)
+            if not member and not await self.home_account(conn, tenant, user):
                 raise HTTPException(404, "当前账号不是该组织的成员")
-            return {"owner": org["manager_id"] == user, "canLeave": org["manager_id"] != user,
+            return {"owner": org["manager_id"] == user,
+                    "canLeave": bool(member) and org["manager_id"] != user,
                     "canManage": await self.admin(conn, org, app, user)}
 
     async def people(self, tenant, app, user, platform):
