@@ -311,7 +311,11 @@ IOT_RULES = tuple(
 SERVICE_RULES = {
     "center": CENTER_RULES,
     "iot": IOT_RULES,
-    "doc": (ApiRule('/project-images', authenticated=True),) + tuple(
+    "doc": (
+        ApiRule('/project-images', authenticated=True),
+        ApiRule('/profile-avatar', authenticated=True),
+        ApiRule('/get/avatars', authenticated=True),
+    ) + tuple(
         resource_rule(p, "documents", "doc_files", "doc_mgmt", "base_doc")
         for p in (
             "/put",

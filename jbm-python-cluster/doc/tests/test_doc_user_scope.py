@@ -40,3 +40,36 @@ def test_file_ownership_is_bound_to_authenticated_tenant_and_user(tmp_path, monk
         assert client.get('/getViewUrl', params={'fileUrl': path}, headers=alice).status_code == 403
         assert client.post('/baseDoc/pageList', json={}).status_code == 200
         assert client.get('/remove/' + path, headers=alice).status_code == 200
+
+
+def test_avatar_is_account_scoped_without_document_grants(tmp_path, monkeypatch):
+    import io
+    from PIL import Image
+
+    config = doc_config(tmp_path)
+    config.raw['jbm']['api-access']['enabled'] = True
+    app = create_app(config)
+
+    async def member(self, request, service):
+        identity = {'userId': int(request.headers.get('X-Test-User', '7')),
+                    'tenantId': int(request.headers.get('X-Test-Tenant', '1'))}
+        authorize_api(service, request.method, request.url.path, identity)
+        return identity
+
+    monkeypatch.setattr(UserInfoAuthClient, 'authenticate_request', member)
+    photo = io.BytesIO()
+    Image.new('RGB', (800, 600), 'green').save(photo, 'JPEG')
+    files = {'file': ('original.jpg', photo.getvalue(), 'image/jpeg')}
+    with TestClient(app) as client:
+        assert client.post('/upload?group=avatars', files=files).status_code == 403
+        for bad in (b'not a png', b'x' * (2 * 1024 * 1024 + 1)):
+            assert client.post('/profile-avatar', files={'file': ('a.png', bad, 'image/png')}).status_code == 400
+        path = client.post('/profile-avatar?group=unrelated&userId=8', files=files).json()['result']
+        assert path.startswith('avatars/upload/') and path.endswith('.png')
+        read = client.get('/get/' + path, headers={'X-Test-Tenant': '2'})
+        assert read.status_code == 200
+        with Image.open(io.BytesIO(read.content)) as image:
+            assert image.format == 'PNG' and image.size == (512, 512)
+        assert client.get('/get/' + path, headers={'X-Test-User': '8'}).status_code == 403
+        assert client.get('/remove/' + path).status_code == 403
+        assert client.get('/get/fixture/avatar.png').status_code == 403

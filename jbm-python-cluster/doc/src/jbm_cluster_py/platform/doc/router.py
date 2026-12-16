@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
+import io
 import re
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
+from PIL import Image, ImageOps
+from starlette.concurrency import run_in_threadpool
 
 from jbm_cluster_py.common.result import fail, ok
 from jbm_cluster_py.common.api_access import is_platform
@@ -17,6 +20,21 @@ from jbm_cluster_py.platform.doc.project_images import authorize_project
 def _content_disposition(disposition: str, filename: str) -> str:
     safe = quote(filename or "file")
     return "%s; filename*=UTF-8''%s" % (disposition, safe)
+
+
+def _avatar_png(content: bytes) -> bytes:
+    try:
+        with Image.open(io.BytesIO(content), formats=('PNG', 'JPEG', 'WEBP')) as source:
+            if source.width * source.height > 4096 * 4096 or getattr(source, 'is_animated', False):
+                raise ValueError
+            size = min(512, source.width, source.height)
+            image = ImageOps.fit(ImageOps.exif_transpose(source).convert('RGBA'), (size, size))
+            image.info.clear()
+            result = io.BytesIO()
+            image.save(result, format='PNG')
+            return result.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        raise HTTPException(400, '请选择有效的 PNG、JPEG 或 WebP 静态头像') from None
 
 
 def build_doc_router(service: DocService) -> APIRouter:
@@ -35,6 +53,10 @@ def build_doc_router(service: DocService) -> APIRouter:
             return  # Isolated domain tests; production cannot disable API protection.
         if not identity:
             raise HTTPException(403, "文档访问未获授权")
+        # Account avatars follow the user across organizations. Never grant a
+        # regular member general upload or document-management permissions.
+        if request.url.path == '/profile-avatar':
+            return
         if is_platform(identity):
             return
         owner = file_owner(request)
@@ -48,6 +70,12 @@ def build_doc_router(service: DocService) -> APIRouter:
         for prefix in ("/get/", "/download/", "/remove/"):
             if path.startswith(prefix):
                 doc = await service.repository.get_doc_by_path(normalize_path(path[len(prefix):]))
+                if prefix == '/get/' and path.startswith('/get/avatars/'):
+                    if doc and doc.get('docGroup') == 'avatars' and str(doc.get('creator')) in {
+                        owner, str(identity['userId'])
+                    }:
+                        return
+                    raise HTTPException(403, '无权访问该头像')
                 scope = re.fullmatch(r'project-images/(\d+)/(\d+)',str((doc or {}).get('docGroup') or ''))
                 if scope:
                     if prefix == '/remove/':
@@ -61,6 +89,20 @@ def build_doc_router(service: DocService) -> APIRouter:
         raise HTTPException(403, "文档全局管理仅限平台管理员")
 
     router = APIRouter(dependencies=[Depends(protect_documents)])
+
+    @router.post('/profile-avatar', tags=['文档资源管理'])
+    async def profile_avatar(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
+        identity = getattr(request.state, 'identity', None) or {}
+        user_id = identity.get('userId')
+        if not user_id:
+            raise HTTPException(403, '请先登录')
+        content = await file.read(2 * 1024 * 1024 + 1)
+        if not content or len(content) > 2 * 1024 * 1024:
+            raise HTTPException(400, '头像不能为空或超过 2 MB')
+        png = await run_in_threadpool(_avatar_png, content)
+        prepared = UploadFile(io.BytesIO(png), filename='avatar.png', headers={'content-type': 'image/png'})
+        doc = await service.upload_doc(prepared, group='avatars', request_path='upload', creator=int(user_id))
+        return ok(doc['docPath'], '头像已上传')
 
     @router.post("/put", tags=["文档资源管理"])
     async def put(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
