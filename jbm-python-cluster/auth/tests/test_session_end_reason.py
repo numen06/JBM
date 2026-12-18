@@ -21,7 +21,8 @@ def test_authoritative_reason_survives_access_removal_and_later_logout(reason, c
             raw = token["access_token"]
             state = await cache.get_json("session_family:" + _hash_token(raw))
             if reason == "replaced":
-                await login(auth, "web")
+                for _ in range(auth.web_session_limit):
+                    await login(auth, "web")
             elif reason == "signed_out":
                 await auth.logout(raw)
             elif reason == "kicked":

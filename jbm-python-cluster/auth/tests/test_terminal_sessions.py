@@ -77,7 +77,7 @@ async def terminal_lifecycle(redis_url=None):
         for terminal in ("web", "miniapp"):
             assert (await other.userinfo(tokens[terminal]["access_token"]))["userId"] == 7
 
-        # Simultaneous new logins still leave exactly one live family.
+        # The per-user/application lock bounds simultaneous Web sessions across workers.
         results = await asyncio.gather(
             *(login(auth if i % 2 else other, "web") for i in range(8)), return_exceptions=True
         )
@@ -91,7 +91,7 @@ async def terminal_lifecycle(redis_url=None):
             except AuthError:
                 with pytest.raises(AuthError):
                     await other.refresh_token(form(result))
-        assert live == 1
+        assert live == 3
 
         # Pause old rotation before registration; a new login wins permanently.
         first = await login(auth, "miniapp")
@@ -124,6 +124,7 @@ def test_same_terminal_replaces_even_a_session_with_expired_access(terminal):
     async def exercise():
         async with backends() as (cache, _):
             auth = service(cache, Terminals())
+            auth.web_session_limit = 1
             first = await login(auth, terminal)
             # The access token can expire while its refresh family stays live.
             await cache.delete("access:" + _hash_token(first["access_token"]))
@@ -276,3 +277,37 @@ def test_mobile_replay_after_a_week_still_revokes_the_current_family(monkeypatch
                 await auth.refresh_token(form(rotated))
 
     asyncio.run(exercise())
+
+
+async def independent_web_sessions(redis_url=None):
+    async with backends(redis_url) as (cache1, cache2):
+        a, b = service(cache1, Terminals()), service(cache2, Terminals())
+        b.signer = a.signer
+        first = await login(a, "web")
+        second = await login(b, "web")
+        third = await login(a, "web")
+        assert (await b.userinfo(first["access_token"]))["userId"] == 7
+        # Refresh neither takes a new slot nor changes the original login order.
+        rotated = await b.refresh_token(form(first))
+        fourth = await login(b, "web")
+        with pytest.raises(AuthError):
+            await a.userinfo(rotated["access_token"])
+        with pytest.raises(AuthError):
+            await a.refresh_token(form(rotated))
+        await b.logout(second["access_token"])
+        with pytest.raises(AuthError):
+            await a.refresh_token(form(second))
+        for session in (third, fourth):
+            assert (await a.userinfo(session["access_token"]))["userId"] == 7
+            assert (await b.refresh_token(form(session)))["terminal_type"] == "web"
+
+
+def test_independent_web_sessions():
+    asyncio.run(independent_web_sessions())
+
+
+def test_independent_web_sessions_across_workers():
+    url = os.getenv("JBM_AUTH_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("set JBM_AUTH_TEST_REDIS_URL")
+    asyncio.run(independent_web_sessions(url))

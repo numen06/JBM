@@ -391,6 +391,10 @@ class AuthService:
         self.access_seconds = int(jwt_config.get("access-token-seconds") or 1800)
         self.refresh_seconds = int(jwt_config.get("refresh-token-seconds") or 604800)
         self.mobile_refresh_seconds = int(jwt_config.get("mobile-refresh-token-seconds") or 1296000)
+        # Shared permissions do not make browser sessions one refresh family.
+        self.web_session_limit = int(self.config.get("web-session-limit", 3))
+        if self.web_session_limit < 1:
+            raise ValueError("web-session-limit must be positive")
         self.session_policy_config = {
             "web-idle-seconds": 7200,
             "web-admin-idle-seconds": 3600,
@@ -2584,7 +2588,7 @@ class AuthService:
         user_id = int(user["user_id"])
         app_id = int(client.get("appId") or 0)
         terminal = str(client.get("terminalType") or "web")
-        if terminal not in {"web", "miniapp", "app"}:
+        if terminal not in {"web", "miniapp", "app", "probe"}:
             raise AuthError("客户端终端类型无效", 400, "invalid_client")
         refresh_seconds = (
             self.mobile_refresh_seconds if terminal in {"miniapp", "app"} else self.refresh_seconds
@@ -2812,8 +2816,11 @@ class AuthService:
                 and not await self.cache.get_json("refresh_family_revoked:" + member)
             ):
                 existing.append(row)
-        limit = 3 if terminal == "app" else 1
+        limit = {"web": self.web_session_limit, "app": 3, "probe": 3}.get(terminal, 1)
+        # Redis sets are unordered. Serialize admission order under the index
+        # lock even for identical timestamps. Legacy families sort first by time.
         existing.sort(key=lambda row: (
+            int(row.get("loginOrder") or 0),
             datetime.fromisoformat(str(row.get("loginTime") or "1970-01-01T00:00:00Z").replace("Z", "+00:00")).timestamp(),
             str(row.get("familyId") or ""),
         ))
@@ -2830,7 +2837,9 @@ class AuthService:
             stale_family = str(stale.get("familyId") or "")
             if stale_family:
                 await self._revoke_refresh_family(stale_family, reason="replaced")
-                await self.record_session_event("SESSION_REPLACED", stale, refresh_state, message="同一终端新登录，原会话已下线")
+                message = ("Web 登录会话数已达上限，最早的会话已下线"
+                           if terminal == "web" else "同一终端新登录，原会话已下线")
+                await self.record_session_event("SESSION_REPLACED", stale, refresh_state, message=message)
             elif stale.get("tokenId"):
                 await self.revoke_access_session(str(stale["tokenId"]))
         row = {
@@ -2869,7 +2878,9 @@ class AuthService:
             ttl, int((refresh_state or {}).get("refreshSeconds") or self.refresh_seconds)
         )
         await self.cache.set_json("session_family:" + token_hash, {"familyId": family_id}, session_ttl)
-        await self.cache.set_json("family_session:" + family_id, row, session_ttl)
+        order = (previous.get("loginOrder", 0) if previous else
+                 max((int(item.get("loginOrder") or 0) for item in existing), default=0) + 1)
+        await self.cache.set_json("family_session:" + family_id, dict(row, loginOrder=order), session_ttl)
         await self.cache.index_add(index_key, family_id, now + session_ttl)
         await self.cache.index_add("client_sessions:" + str(client.get("clientId") or ""), family_id, now + session_ttl)
 

@@ -22,6 +22,8 @@ jbm:
     login-error-number: 5
     login-error-limit-minutes: 10
     cache-prefix: jbm:auth
+    # Maximum live browser sessions per user and application.
+    web-session-limit: 3
     session-policy:
       web-idle-seconds: 7200
       web-admin-idle-seconds: 3600

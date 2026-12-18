@@ -190,6 +190,7 @@ def test_login_limit_uses_user_index_and_ends_evicted_family():
                 raise AssertionError("login must not scan global sessions")
 
             cache.list_json = forbid_scan
+            auth.web_session_limit = 1
             first = await issue(auth)
             second = await issue(auth)
             with pytest.raises(AuthError):

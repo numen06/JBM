@@ -54,6 +54,30 @@ def test_mobile_registration_migration_is_idempotent_and_preserves_settings(tmp_
     engine.dispose()
 
 
+def test_probe_registration_is_scoped_idempotent_and_respects_disabled(tmp_path):
+    path = Path(__file__).resolve().parents[2] / "center/migrations/versions/20261218_36_probe_terminal.py"
+    spec = importlib.util.spec_from_file_location("probe_migration", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        conn.execute(text("CREATE TABLE base_app (app_id INTEGER PRIMARY KEY, api_key TEXT, extend_data TEXT)"))
+        conn.execute(text("INSERT INTO base_app VALUES (1,:key,:data),(2,'other','{}')"),
+                     {"key": migration.CLIENT_ID, "data": '{"other": true}'})
+        migration.upgrade()
+        migration.upgrade()
+        rows = conn.execute(text("SELECT extend_data FROM base_app ORDER BY app_id")).scalars().all()
+        assert rows[1] == "{}"
+        data = json.loads(rows[0])
+        assert data["other"] is True
+        probe = data["oauth"]["terminalClients"]["probe"]
+        assert probe == {"enabled": True, "redirectUris": ["/login/callback"]}
+        probe["enabled"] = False
+        conn.execute(text("UPDATE base_app SET extend_data=:data WHERE app_id=1"), {"data": json.dumps(data)})
+        migration.upgrade()
+        assert json.loads(conn.scalar(text("SELECT extend_data FROM base_app WHERE app_id=1"))) == data
+
+
 def test_registered_clients_share_app_permissions_but_not_sessions(tmp_path):
     url = f"sqlite+aiosqlite:///{tmp_path / 'clients.db'}"
 
@@ -61,6 +85,7 @@ def test_registered_clients_share_app_permissions_but_not_sessions(tmp_path):
         await seed_database(url)
         repo = AuthRepository({"url": url})
         assert await repo.find_client("JBM:miniapp") is None
+        assert await repo.find_client("JBM:probe") is None
         async with repo.engine.begin() as conn:
             row = json.loads(
                 (
@@ -69,14 +94,14 @@ def test_registered_clients_share_app_permissions_but_not_sessions(tmp_path):
             )
             row["oauth"]["terminalClients"] = {
                 t: {"enabled": True, "redirectUris": ["/login/callback"]}
-                for t in ("miniapp", "app")
+                for t in ("miniapp", "app", "probe")
             }
             await conn.execute(
                 text("UPDATE base_app SET extend_data=:data WHERE api_key='JBM'"),
                 {"data": json.dumps(row)},
             )
         parent = await repo.find_client("JBM")
-        for terminal in ("miniapp", "app"):
+        for terminal in ("miniapp", "app", "probe"):
             registered = await repo.find_client("JBM:" + terminal)
             assert registered["appId"] == parent["appId"] == 1000
             assert registered["publicClient"] is True
@@ -132,17 +157,26 @@ def test_registered_clients_share_app_permissions_but_not_sessions(tmp_path):
 
         tokens = {
             terminal: login("JBM" + (":" + terminal if terminal != "web" else ""))
-            for terminal in ("web", "miniapp", "app")
+            for terminal in ("web", "miniapp", "app", "probe")
         }
         for terminal, token in tokens.items():
             assert token["terminal_type"] == terminal
             user = identity(token)
             assert user["success"] is True
             assert "ACTION_SAVE" in user["result"]["permissions"]
+        # Probe sign-in is temporary. It cannot evict even a full Web pool.
+        web = [tokens["web"], login("JBM"), login("JBM")]
+        probe = login("JBM:probe")
+        assert probe["terminal_type"] == "probe"
+        assert client.post("/oauth2/logout", data={
+            "access_token": probe["access_token"], "refresh_token": probe["refresh_token"]
+        }).json()["success"]
+        assert not identity(probe)["success"]
+        assert all(identity(session)["success"] for session in web)
         replacement = login("JBM:miniapp")
         assert identity(tokens["miniapp"])["success"] is False
         assert identity(replacement)["success"] is True
-        for terminal in ("web", "app"):
+        for terminal in ("web", "app", "probe"):
             assert identity(tokens[terminal])["success"] is True
         assert (
             client.post(

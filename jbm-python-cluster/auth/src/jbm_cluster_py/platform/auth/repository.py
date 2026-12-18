@@ -263,10 +263,10 @@ class AuthRepository:
         client_id = str(client_id or "").strip()
         if not client_id:
             return None
-        # Mobile clients are explicit registrations under the same application,
+        # Terminal clients are explicit registrations under the same application,
         # so roles/tenant entitlements stay shared while sessions stay separate.
         parent_id, separator, terminal = client_id.rpartition(":")
-        if separator and terminal in {"miniapp", "app"}:
+        if separator and terminal in {"miniapp", "app", "probe"}:
             parent = await self.find_client(parent_id)
             registrations = (parent or {}).get("terminalClients")
             registration = (

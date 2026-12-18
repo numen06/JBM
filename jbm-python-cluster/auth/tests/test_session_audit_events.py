@@ -11,7 +11,9 @@ from test_auth_compat import auth_config, capture_audit, seed_database
 def test_login_refresh_failure_replacement_and_logout_are_durable_and_redacted(tmp_path):
     url = f"sqlite+aiosqlite:///{tmp_path / 'audit.db'}"
     asyncio.run(seed_database(url))
-    with TestClient(create_app(auth_config(url))) as client:
+    config = auth_config(url)
+    config.raw["jbm"]["auth"]["web-session-limit"] = 1
+    with TestClient(create_app(config)) as client:
         audit = capture_audit(client)
         form = {
             "grant_type": "password",
