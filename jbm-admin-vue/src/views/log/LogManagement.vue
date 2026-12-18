@@ -258,6 +258,7 @@ function accountTerminal(row: BaseAccountLog) {
   if (!row.clientId) return '未记录'
   if (row.clientId.endsWith(':miniapp')) return '小程序'
   if (row.clientId.endsWith(':app')) return 'APP'
+  if (row.clientId.endsWith(':probe')) return '飞鸽探针'
   return 'Web'
 }
 

@@ -155,7 +155,7 @@ function formatEffectiveExpiredTime(row: SysUserOnline) {
 }
 
 function terminalLabel(row: SysUserOnline) {
-  return ({ web: 'Web', miniapp: '小程序', app: 'APP' } as Record<string, string>)[row.terminalType ?? ''] ?? '未记录'
+  return ({ web: 'Web', miniapp: '小程序', app: 'APP', probe: '飞鸽探针' } as Record<string, string>)[row.terminalType ?? ''] ?? '未记录'
 }
 
 function isExpired(row: SysUserOnline) {

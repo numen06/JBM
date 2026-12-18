@@ -469,7 +469,7 @@ export interface SysUserOnline {
   loginTime?: string
   expiredTime?: string
   activityTime?: string
-  terminalType?: 'web' | 'miniapp' | 'app' | string
+  terminalType?: 'web' | 'miniapp' | 'app' | 'probe' | string
   lastRefreshTime?: string | null
   accessTokenExpiresAt?: string | null
   reauthRequiredAt?: string | null
