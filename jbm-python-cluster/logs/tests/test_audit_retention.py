@@ -48,3 +48,26 @@ async def test_save_uses_effective_loki_rules_and_restores_on_failure(tmp_path, 
         with pytest.raises(HTTPException, match="尚未确认生效"):
             await manager.save(after, before)
         assert policy.read_bytes() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("priority", [1001, 999])
+async def test_shared_policy_preserves_legacy_exception(tmp_path, priority):
+    config = {
+        "compactor": {"retention_enabled": True},
+        "limits_config": {"retention_period": "30d", "retention_stream": [
+            {"selector": '{job="jbm-security-audit",source=~"legacy-(login|gateway)"}',
+             "period": "1096d", "priority": priority},
+            {"selector": '{job="jbm-security-audit"}', "period": "1y", "priority": 999},
+        ]},
+    }
+    manager = retention.AuditRetention("http://loki", "platform-security", 365, tmp_path / "rules")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=config))) as client:
+        if priority == 999:
+            with pytest.raises(ValueError):
+                await manager._active(client)
+            return
+        status, _ = await manager._active(client)
+        assert status["days"] == {"login": 365, "access": 365, "operation": 365}
+        assert status["legacyDays"] == 1096
+        assert status["editable"] is False

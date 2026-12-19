@@ -34,6 +34,19 @@ def retention_days(value):
     return years * 365 + weeks * 7 + days + hours // 24
 
 
+def shared_audit_policy(limits):
+    """Recognize the existing static audit policy, including its historical exception."""
+    rules = limits.get("retention_stream") or []
+    if len(rules) != 2:
+        return None
+    by_selector = {rule["selector"]: rule for rule in rules}
+    audit = by_selector.get('{job="jbm-security-audit"}')
+    legacy = by_selector.get('{job="jbm-security-audit",source=~"legacy-(login|gateway)"}')
+    if not audit or not legacy or legacy.get("priority", 0) <= audit.get("priority", 0):
+        return None
+    return dict.fromkeys(SELECTORS, retention_days(audit["period"])), retention_days(legacy["period"])
+
+
 def audit_retention(limits):
     rules = limits.get("retention_stream") or []
     if not rules:
@@ -86,6 +99,12 @@ class AuditRetention:
                 raise HTTPException(503, "日志库运行配置包含其他策略，请由运维核对")
             if "retention_stream" in tenant_policy:
                 limits = {**limits, **tenant_policy}
+        # A per-tenant write would replace the historical exception. Keep it read-only.
+        shared = shared_audit_policy(limits)
+        if shared:
+            days, legacy_days = shared
+            return {"days": days, "legacyDays": legacy_days, "minimumDays": self.minimum_days,
+                    "maximumDays": MAX_DAYS, "editable": False}, tenant
         days = audit_retention(limits)
         editable = (
             os.name != "nt"

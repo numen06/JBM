@@ -15,3 +15,5 @@ runtime_config:
 仅向日志服务设置 `JBM_AUDIT_LOKI_ADMIN_URL`，指向内部 Loki HTTP 地址。该连接需要读取 `/config` 和 `/metrics`。本地 Compose 可叠加使用 `compose.audit-retention.yml`，并设置 `JBM_AUDIT_LOKI_CONFIG` 和 `JBM_AUDIT_RETENTION_DIR`。保留公网和 Loki 读写代理原有的访问限制。
 
 初次启用时三类日志沿用实际全局留存值。验证应先在隔离环境保存不同天数、回读并重启核对持久化。缩短周期可能清理超过新期限的记录，生产验收可保存与当前值相同的策略。
+
+共享集群如已使用全量审计流和迁移前登录、访问流两条静态规则，保留原 Loki 配置。仅在同一内部网络的日志服务配置 `JBM_AUDIT_LOKI_ADMIN_URL=http://loki:3100`（服务名按环境核对）。页面只读展示当前期限和优先级更高的历史期限，不挂载可写目录，不覆盖历史规则。其他未知规则仍需运维核对。

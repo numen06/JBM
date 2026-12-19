@@ -341,7 +341,7 @@ onMounted(async () => {
   <div>
     <PageHeader
       title="组织管理"
-      :description="`共 ${orgTotal} 个组织；左侧选择根组织，右侧维护完整组织树（支持多级子部门）`"
+      :description="`共 ${orgTotal} 个组织；选择根组织后可管理下级部门`"
     >
       <template #actions>
         <div class="inline-flex rounded-md border bg-muted/30 p-0.5">
@@ -396,8 +396,8 @@ onMounted(async () => {
       </template>
     </PageHeader>
 
-    <div v-if="viewMode === 'tree'" class="flex gap-4 min-h-[520px]">
-      <aside class="w-72 shrink-0 flex flex-col rounded-lg border bg-card">
+    <div v-if="viewMode === 'tree'" class="flex min-w-0 flex-col gap-4 lg:min-h-[520px] lg:flex-row">
+      <aside class="w-full min-w-0 shrink-0 flex flex-col lg:w-72 rounded-lg border bg-card">
         <div class="border-b px-3 py-2 text-sm font-medium text-muted-foreground">
           根组织
         </div>
@@ -410,7 +410,7 @@ onMounted(async () => {
         <div v-else-if="!filteredRootOrgs.length" class="p-4 text-sm text-muted-foreground">
           {{ rootKeyword ? '未找到匹配根组织' : '暂无根组织' }}
         </div>
-        <ul v-else class="flex-1 max-h-[560px] overflow-y-auto py-1">
+        <ul v-else class="flex-1 max-h-48 lg:max-h-[560px] overflow-y-auto py-1">
           <li
             v-for="root in filteredRootOrgs"
             :key="orgRowId(root)"
@@ -430,17 +430,17 @@ onMounted(async () => {
         </ul>
       </aside>
 
-      <main class="min-w-0 flex-1 space-y-4">
+      <div class="min-w-0 space-y-4 lg:flex-1">
         <Card v-if="selectedOrg">
-          <CardHeader class="flex flex-row items-start justify-between space-y-0 pb-3">
-            <div>
+          <CardHeader class="flex flex-wrap items-start justify-between gap-3 space-y-0 pb-3 sm:flex-row">
+            <div class="min-w-0 break-all">
               <CardTitle>{{ selectedOrg.orgName }}</CardTitle>
               <p class="mt-1 text-sm text-muted-foreground">
                 ID {{ orgRowId(selectedOrg) }}
                 <span v-if="selectedOrg.orgCode"> · 编码 {{ selectedOrg.orgCode }}</span>
               </p>
             </div>
-            <div class="flex shrink-0 gap-2">
+            <div class="flex flex-wrap gap-2">
               <Button size="sm" @click="openCreateChild(selectedOrg)">
                 <Plus class="mr-1 h-3.5 w-3.5" />
                 新建子组织
@@ -459,7 +459,7 @@ onMounted(async () => {
             </div>
           </CardHeader>
           <CardContent>
-            <dl class="grid grid-cols-2 gap-x-6 gap-y-3 text-sm md:grid-cols-3">
+            <dl class="grid grid-cols-2 break-words gap-x-6 gap-y-3 text-sm md:grid-cols-3">
               <div>
                 <dt class="text-muted-foreground">父级组织</dt>
                 <dd>{{ orgLabel(selectedOrg.parentId) }}</dd>
@@ -492,18 +492,18 @@ onMounted(async () => {
 
         <Card v-else>
           <CardContent class="py-10 text-center text-sm text-muted-foreground">
-            请从左侧选择根组织，或新建根组织
+            请选择根组织，或新建根组织
           </CardContent>
         </Card>
 
         <Card>
-          <CardHeader class="flex flex-row items-center justify-between space-y-0 pb-3">
+          <CardHeader class="flex flex-wrap justify-between gap-2 space-y-0 pb-3 sm:flex-row sm:items-center">
             <CardTitle class="text-base">组织树</CardTitle>
-            <div class="flex items-center gap-2">
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
               <Input
                 v-model="treeKeyword"
                 placeholder="搜索组织"
-                class="h-8 w-40"
+                class="h-8 min-w-24 flex-1 sm:w-40 sm:flex-none"
               />
               <Button variant="outline" size="sm" class="h-8" @click="expandAllBranches">
                 全部展开
@@ -527,7 +527,7 @@ onMounted(async () => {
                 :key="orgRowId(row.org)"
                 class="group flex cursor-pointer items-center gap-1 rounded-sm px-3 py-1.5 text-sm hover:bg-muted/60"
                 :class="sameOrgId(orgRowId(row.org), selectedOrgId) ? 'bg-primary/10 text-primary font-medium' : ''"
-                :style="{ paddingLeft: `${row.depth * 16 + 12}px` }"
+                :style="{ paddingLeft: `${Math.min(row.depth, 5) * 16 + 12}px` }"
                 @click="selectTreeNode(row.org)"
               >
                 <button
@@ -542,7 +542,7 @@ onMounted(async () => {
                 <span v-else class="inline-block w-5 shrink-0" />
                 <span class="truncate flex-1">{{ row.org.orgName }}</span>
                 <div
-                  class="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
+                  class="flex shrink-0 items-center gap-0.5 transition-opacity lg:opacity-0 lg:group-focus-within:opacity-100 lg:group-hover:opacity-100"
                   @click.stop
                 >
                   <Button
@@ -585,7 +585,7 @@ onMounted(async () => {
             </ul>
           </CardContent>
         </Card>
-      </main>
+      </div>
     </div>
 
     <DataTableShell v-else :loading="loading" :error="error" :empty="!items.length">

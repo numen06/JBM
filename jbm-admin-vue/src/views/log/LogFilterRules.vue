@@ -26,6 +26,7 @@ type RetentionStatus = {
   days: RetentionDays
   minimumDays: number
   maximumDays: number
+  legacyDays?: number
   editable: boolean
 }
 
@@ -244,6 +245,9 @@ onMounted(loadSettings)
             />
           </div>
         </div>
+        <p v-if="retention.legacyDays" class="text-sm text-muted-foreground">
+          迁移前的登录和访问日志单独保留 {{ retention.legacyDays }} 天。该策略由日志服务统一管理。
+        </p>
         <Button v-if="retention.editable" type="submit" :disabled="retentionSaving || retentionLoading">
           {{ retentionSaving ? '等待日志库确认生效…' : '保存留存设置' }}
         </Button>
