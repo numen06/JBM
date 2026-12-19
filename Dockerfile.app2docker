@@ -71,6 +71,11 @@ WORKDIR /jbm
 COPY jbm-admin-vue/package*.json ./
 COPY jbm-admin-vue/packages ./packages
 RUN npm ci
+# npm can silently skip Rolldown's native optional dependency on a network
+# failure. Check the actual build host and retry once with the same lockfile.
+RUN node --input-type=module -e "await import('rolldown')" || ( \
+    npm ci --include=optional --prefer-offline --no-audit --registry=https://registry.npmmirror.com \
+    && node --input-type=module -e "await import('rolldown')" )
 COPY jbm-admin-vue ./
 RUN JBM_ADMIN_BASE_PATH="${JBM_ADMIN_BASE_PATH}" npm run build \
     && mkdir -p /packs \
